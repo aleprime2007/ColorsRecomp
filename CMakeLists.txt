@@ -1,4 +1,367 @@
 cmake_minimum_required(VERSION 3.20)
+
+# ---------------------------------------------------------------------------
+# ColorsRecomp build wrapper
+#
+# This repository is a ModernGekko fork: the runtime lives in this tree and
+# the per-game module is generated from recompiled/.  Configure normally and
+# this file builds two isolated child projects with bounded inner parallelism:
+#
+#   build/moderngekko-build/  ModernGekko runner and its runtime
+#   build/module-build/       g<id>_recomp module (src/module wrapper)
+#
+# The runner child is this same source tree configured with
+# COLORS_RUNTIME_ONLY=ON, which makes this file fall through to the ordinary
+# ModernGekko project below.  Keeping the runtime in a child build is what
+# lets `cmake --build build -j` stay safe on memory-constrained hosts: the
+# outer -j only schedules two stamp targets, while each child caps its own
+# compiler jobs.
+# ---------------------------------------------------------------------------
+if(NOT COLORS_RUNTIME_ONLY)
+    project(ColorsRecomp LANGUAGES C CXX)
+
+    set(CMAKE_C_STANDARD 11)
+    set(CMAKE_C_STANDARD_REQUIRED ON)
+    if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+        set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+    endif()
+
+    option(COLORS_NATIVE_ARCH "Tune the recompiled module for the build CPU" ON)
+    set(COLORS_MODULE_OPT_LEVEL "2" CACHE STRING
+        "Optimization level (0-3) used to compile the recompiled chunks")
+
+    # -----------------------------------------------------------------------
+    # Paths and prerequisites.
+    # -----------------------------------------------------------------------
+    set(COLORS_GENERATED_DIR "${CMAKE_SOURCE_DIR}/recompiled/generated" CACHE PATH
+        "DolRecomp output directory (generated.h, generated_smc.txt, chunks/)")
+    set(COLORS_GAME_DIR "${CMAKE_SOURCE_DIR}/game" CACHE PATH
+        "Extracted Sonic Colors game root (contains sys/main.dol)")
+    set(COLORS_GAME_DOL "${COLORS_GAME_DIR}/sys/main.dol" CACHE FILEPATH
+        "main.dol used to hash recompiled chunks")
+
+    # The ModernGekko sources are this repository; its Dolphin/RecompCore
+    # checkout is the vendored submodule.
+    set(COLORS_RUNTIME_VENDOR_DIR "${CMAKE_SOURCE_DIR}/vendor/dolphin")
+    set(COLORS_GXRUNTIME_DIR "${COLORS_RUNTIME_VENDOR_DIR}/GXRuntime")
+    set(COLORS_MODULE_TEMPLATE_DIR "${COLORS_RUNTIME_VENDOR_DIR}/module-template")
+    set(COLORS_CHASSIS_ABI_DIR
+        "${COLORS_RUNTIME_VENDOR_DIR}/Source/Core/Core/PowerPC/StaticRecomp")
+
+    if(NOT EXISTS "${COLORS_RUNTIME_VENDOR_DIR}/CMakeLists.txt" OR
+       NOT EXISTS "${COLORS_MODULE_TEMPLATE_DIR}/CMakeLists.txt" OR
+       NOT EXISTS "${COLORS_GXRUNTIME_DIR}/src/core/cpu.c" OR
+       NOT EXISTS "${COLORS_RUNTIME_VENDOR_DIR}/Externals/SDL/SDL/CMakeLists.txt")
+        message(FATAL_ERROR
+            "ModernGekko's vendored dependencies are not initialized.\n"
+            "Run: git submodule update --init --recursive")
+    endif()
+
+    if(NOT EXISTS "${COLORS_GENERATED_DIR}/generated.h")
+        message(FATAL_ERROR
+            "Recompiled output not found at ${COLORS_GENERATED_DIR}.\n"
+            "Recompile game/sys/main.dol with DolRecomp first.")
+    endif()
+    if(NOT EXISTS "${COLORS_GENERATED_DIR}/generated_smc.txt")
+        message(FATAL_ERROR
+            "Missing ${COLORS_GENERATED_DIR}/generated_smc.txt (DolRecomp output "
+            "is incomplete).")
+    endif()
+    if(NOT EXISTS "${COLORS_GAME_DOL}")
+        message(FATAL_ERROR
+            "Game boot DOL not found at ${COLORS_GAME_DOL}.\n"
+            "Extract your own copy of Sonic Colors into ${COLORS_GAME_DIR}.")
+    endif()
+
+    file(GLOB COLORS_CHUNKS CONFIGURE_DEPENDS
+        "${COLORS_GENERATED_DIR}/chunks/*.c")
+    list(LENGTH COLORS_CHUNKS COLORS_CHUNK_COUNT)
+    if(COLORS_CHUNK_COUNT EQUAL 0)
+        message(FATAL_ERROR
+            "No recompiled chunks found in ${COLORS_GENERATED_DIR}/chunks")
+    endif()
+
+    # -----------------------------------------------------------------------
+    # Disc ID.  The boot header carries it (SNCE8P here); fall back to the
+    # known Sonic Colors US id when boot.bin is unavailable.
+    # -----------------------------------------------------------------------
+    set(COLORS_GAME_ID "" CACHE STRING
+        "Disc ID of game/sys/main.dol (used for the module name)")
+    if(NOT COLORS_GAME_ID)
+        set(_colors_game_id "SNCE8P")
+        if(EXISTS "${COLORS_GAME_DIR}/sys/boot.bin")
+            file(READ "${COLORS_GAME_DIR}/sys/boot.bin" _colors_boot
+                 OFFSET 0 LIMIT 6)
+            string(REGEX REPLACE "[^A-Za-z0-9]" "" _colors_boot "${_colors_boot}")
+            if(_colors_boot)
+                set(_colors_game_id "${_colors_boot}")
+            endif()
+            unset(_colors_boot)
+        endif()
+        set(COLORS_GAME_ID "${_colors_game_id}" CACHE STRING
+            "Disc ID of game/sys/main.dol (used for the module name)" FORCE)
+        unset(_colors_game_id)
+    endif()
+    set(COLORS_MODULE_NAME "g${COLORS_GAME_ID}_recomp")
+
+    # -----------------------------------------------------------------------
+    # Build locations and bounded job counts.
+    # -----------------------------------------------------------------------
+    set(COLORS_RUNTIME_BUILD_DIR "${CMAKE_BINARY_DIR}/moderngekko-build")
+    set(COLORS_MODULE_BUILD_DIR "${CMAKE_BINARY_DIR}/module-build")
+    set(COLORS_MODULE_STAGE_DIR "${CMAKE_BINARY_DIR}/module-generated")
+    set(COLORS_MODULES_DIR "${CMAKE_BINARY_DIR}/modules")
+    set(COLORS_RUNNER
+        "${COLORS_RUNTIME_BUILD_DIR}/moderngekko-run${CMAKE_EXECUTABLE_SUFFIX}")
+    set(COLORS_MODULE_FILE
+        "${COLORS_MODULE_BUILD_DIR}/${COLORS_MODULE_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+
+    cmake_host_system_information(RESULT _colors_mem_mb QUERY TOTAL_PHYSICAL_MEMORY)
+
+    set(COLORS_RUNTIME_JOBS "" CACHE STRING
+        "Parallel jobs for the ModernGekko build (default: RAM based)")
+    if(NOT COLORS_RUNTIME_JOBS)
+        # Dolphin's heavy C++ TUs can approach ~1.5 GiB each; reserve 2 GiB for
+        # the OS and cap at 4 so a 14 GiB host stays clear of the OOM killer.
+        math(EXPR _colors_jobs "(${_colors_mem_mb} - 2048) / 1536")
+        if(_colors_jobs LESS 1)
+            set(_colors_jobs 1)
+        elseif(_colors_jobs GREATER 4)
+            set(_colors_jobs 4)
+        endif()
+        set(COLORS_RUNTIME_JOBS "${_colors_jobs}" CACHE STRING
+            "Parallel jobs for the ModernGekko build (default: RAM based)" FORCE)
+        unset(_colors_jobs)
+    endif()
+
+    set(COLORS_MODULE_JOBS "" CACHE STRING
+        "Parallel jobs for the recompiled module build (default: RAM based)")
+    if(NOT COLORS_MODULE_JOBS)
+        # The generated chunks are smaller than Dolphin's TUs (~0.5-0.8 GiB
+        # each), so a slightly wider cap is safe.  The module build runs after
+        # the runtime build, never concurrently with it.
+        math(EXPR _colors_jobs "(${_colors_mem_mb} - 2048) / 768")
+        if(_colors_jobs LESS 1)
+            set(_colors_jobs 1)
+        elseif(_colors_jobs GREATER 6)
+            set(_colors_jobs 6)
+        endif()
+        set(COLORS_MODULE_JOBS "${_colors_jobs}" CACHE STRING
+            "Parallel jobs for the recompiled module build (default: RAM based)" FORCE)
+        unset(_colors_jobs)
+    endif()
+
+    # Prefer Ninja for the inner builds: it bounds jobs with --parallel and,
+    # with CMAKE_NINJA_FORCE_RESPONSE_FILE, survives the module's ~450-object
+    # link.
+    find_program(COLORS_NINJA_EXECUTABLE ninja)
+    if(COLORS_NINJA_EXECUTABLE)
+        set(COLORS_INNER_GENERATOR Ninja)
+    else()
+        set(COLORS_INNER_GENERATOR "${CMAKE_GENERATOR}")
+    endif()
+
+    # -----------------------------------------------------------------------
+    # ModernGekko runtime.
+    # -----------------------------------------------------------------------
+    include(ExternalProject)
+
+    set(COLORS_RUNTIME_CMAKE_ARGS
+        -DCMAKE_BUILD_TYPE=Release
+        # The child re-reads this file; this sentinel selects the ordinary
+        # ModernGekko project instead of recursing into the wrapper again.
+        -DCOLORS_RUNTIME_ONLY=ON
+        -DMODERNGEKKO_ENABLE_DOLPHIN_RUNTIME=ON
+        -DMODERNGEKKO_ENABLE_DYNAMIC_MODULES=ON
+        -DMODERNGEKKO_ENABLE_DOLPHIN_TESTS=OFF
+        -DMODERNGEKKO_ENABLE_DISC_TOOL=OFF
+        -DBUILD_TESTING=OFF
+        # Long-term project identity; keeps the user directory and window title
+        # recognisable while the underlying runtime is ModernGekko.
+        -DMODERNGEKKO_FRONTEND_NAME=ColorsRecomp
+        -DMODERNGEKKO_DEFAULT_WINDOW_TITLE=ColorsRecomp
+        -DMODERNGEKKO_REQUIRED_DISC_ID=${COLORS_GAME_ID}
+        -DCMAKE_INSTALL_PREFIX=${COLORS_RUNTIME_BUILD_DIR}/install)
+    if(CMAKE_C_COMPILER)
+        list(APPEND COLORS_RUNTIME_CMAKE_ARGS
+            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER})
+    endif()
+    if(CMAKE_CXX_COMPILER)
+        list(APPEND COLORS_RUNTIME_CMAKE_ARGS
+            -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
+    endif()
+
+    # ModernGekko's Wayland frontend needs the wayland-protocols XML files.
+    # Some distributions don't package them, but SDL (vendored below) ships the
+    # exact three files.  Prefer the system copy when it exists so distro
+    # updates win.
+    set(_colors_sdl_wayland_protocols
+        "${COLORS_RUNTIME_VENDOR_DIR}/Externals/SDL/SDL/wayland-protocols")
+    if(NOT EXISTS "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml" AND
+       EXISTS "${_colors_sdl_wayland_protocols}/xdg-shell.xml")
+        list(APPEND COLORS_RUNTIME_CMAKE_ARGS
+            -DMODERNGEKKO_XDG_SHELL_XML=${_colors_sdl_wayland_protocols}/xdg-shell.xml
+            -DMODERNGEKKO_XDG_DECORATION_XML=${_colors_sdl_wayland_protocols}/xdg-decoration-unstable-v1.xml
+            -DMODERNGEKKO_IDLE_INHIBIT_XML=${_colors_sdl_wayland_protocols}/idle-inhibit-unstable-v1.xml)
+    endif()
+    unset(_colors_sdl_wayland_protocols)
+
+    # Dolphin's link commands are long enough to exceed the shell's argument
+    # limit, and CMake only emits response files for Ninja when this variable
+    # is set.  It is read by the generator at configure time, so it must be in
+    # the environment of the configure command (and of the build command for
+    # regeneration).
+    set(COLORS_INNER_ENV "${CMAKE_COMMAND}" -E env
+        CMAKE_NINJA_FORCE_RESPONSE_FILE=1)
+
+    ExternalProject_Add(colors_moderngekko
+        SOURCE_DIR "${CMAKE_SOURCE_DIR}"
+        BINARY_DIR "${COLORS_RUNTIME_BUILD_DIR}"
+        CONFIGURE_COMMAND
+            ${COLORS_INNER_ENV}
+            "${CMAKE_COMMAND}" -S "${CMAKE_SOURCE_DIR}" -B "${COLORS_RUNTIME_BUILD_DIR}"
+            -G "${COLORS_INNER_GENERATOR}" ${COLORS_RUNTIME_CMAKE_ARGS}
+        # Only the runner (and the tiny module inspector) are needed.  The
+        # default `all` target would also build the launcher, the port tool and
+        # DolRecomp.
+        BUILD_COMMAND
+            ${COLORS_INNER_ENV}
+            "${CMAKE_COMMAND}" --build "${COLORS_RUNTIME_BUILD_DIR}"
+            --parallel "${COLORS_RUNTIME_JOBS}"
+            --target moderngekko-run moderngekko-module-info
+        INSTALL_COMMAND ""
+        UPDATE_COMMAND ""
+        BUILD_BYPRODUCTS "${COLORS_RUNNER}"
+                         "${COLORS_RUNTIME_BUILD_DIR}/moderngekko-module-info${CMAKE_EXECUTABLE_SUFFIX}"
+        USES_TERMINAL_CONFIGURE TRUE
+        USES_TERMINAL_BUILD TRUE)
+
+    # -----------------------------------------------------------------------
+    # Per-game native module.
+    #
+    # ModernGekko ships the canonical module template.  It builds the DolRecomp
+    # chunks plus GXRuntime's CPU implementation behind the StaticRecomp module
+    # ABI and exports staticrecomp_get_module.  src/module/ is a thin wrapper
+    # around it that injects the batched-dispatch override (src/module/
+    # batch_dispatch.c); the template's export is renamed at compile time so
+    # the override can provide the real entry point with the same descriptor.
+    #
+    # The template expects main.dol beside the generated output; stage a
+    # symlinked view of recompiled/generated with the DOL added.
+    # -----------------------------------------------------------------------
+    file(MAKE_DIRECTORY "${COLORS_MODULE_STAGE_DIR}")
+
+    function(colors_stage_generated source destination)
+        file(REMOVE "${destination}")
+        file(CREATE_LINK "${source}" "${destination}" SYMBOLIC RESULT _colors_link)
+        if(_colors_link)
+            get_filename_component(_colors_destination_dir "${destination}" DIRECTORY)
+            file(MAKE_DIRECTORY "${_colors_destination_dir}")
+            file(COPY "${source}" DESTINATION "${_colors_destination_dir}")
+        endif()
+    endfunction()
+
+    colors_stage_generated("${COLORS_GENERATED_DIR}/generated.h"
+                           "${COLORS_MODULE_STAGE_DIR}/generated.h")
+    colors_stage_generated("${COLORS_GENERATED_DIR}/generated_smc.txt"
+                           "${COLORS_MODULE_STAGE_DIR}/generated_smc.txt")
+    colors_stage_generated("${COLORS_GENERATED_DIR}/chunks"
+                           "${COLORS_MODULE_STAGE_DIR}/chunks")
+    colors_stage_generated("${COLORS_GAME_DOL}"
+                           "${COLORS_MODULE_STAGE_DIR}/main.dol")
+    if(EXISTS "${COLORS_GENERATED_DIR}/generated.c")
+        colors_stage_generated("${COLORS_GENERATED_DIR}/generated.c"
+                               "${COLORS_MODULE_STAGE_DIR}/generated.c")
+    endif()
+
+    # Optimization flags for the module.  The template pins FP semantics
+    # (-ffp-contract=off -fno-fast-math); -march=native only tunes
+    # integer/vector code generation and is safe alongside them.
+    set(COLORS_MODULE_EXTRA_C_FLAGS "")
+    if(COLORS_NATIVE_ARCH AND NOT MSVC)
+        set(COLORS_MODULE_EXTRA_C_FLAGS "-march=native")
+    endif()
+
+    set(COLORS_MODULE_CONFIGURE_ARGS
+        -DCMAKE_BUILD_TYPE=Release
+        -DGAME_ID=${COLORS_GAME_ID}
+        -DGENERATED_DIR=${COLORS_MODULE_STAGE_DIR}
+        -DGXRUNTIME_DIR=${COLORS_GXRUNTIME_DIR}
+        -DCHASSIS_ABI_DIR=${COLORS_CHASSIS_ABI_DIR}
+        -DRECOMPCORE_MODULE_OPT_LEVEL=${COLORS_MODULE_OPT_LEVEL}
+        -DCOLORS_TEMPLATE_DIR=${COLORS_MODULE_TEMPLATE_DIR}
+        -DCOLORS_BATCH_SOURCE=${CMAKE_SOURCE_DIR}/src/module/batch_dispatch.c
+        -DCOLORS_MODULE_TARGET=${COLORS_MODULE_NAME})
+    if(CMAKE_C_COMPILER)
+        list(APPEND COLORS_MODULE_CONFIGURE_ARGS
+            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER})
+    endif()
+    if(COLORS_MODULE_EXTRA_C_FLAGS)
+        list(APPEND COLORS_MODULE_CONFIGURE_ARGS
+            "-DCMAKE_C_FLAGS=${COLORS_MODULE_EXTRA_C_FLAGS}")
+    endif()
+
+    ExternalProject_Add(colors_game_module
+        SOURCE_DIR "${CMAKE_SOURCE_DIR}/src/module"
+        BINARY_DIR "${COLORS_MODULE_BUILD_DIR}"
+        CONFIGURE_COMMAND
+            ${COLORS_INNER_ENV}
+            "${CMAKE_COMMAND}" -S "${CMAKE_SOURCE_DIR}/src/module"
+            -B "${COLORS_MODULE_BUILD_DIR}"
+            -G "${COLORS_INNER_GENERATOR}" ${COLORS_MODULE_CONFIGURE_ARGS}
+        BUILD_COMMAND
+            ${COLORS_INNER_ENV}
+            "${CMAKE_COMMAND}" --build "${COLORS_MODULE_BUILD_DIR}"
+            --parallel "${COLORS_MODULE_JOBS}"
+            --target "${COLORS_MODULE_NAME}"
+        INSTALL_COMMAND ""
+        UPDATE_COMMAND ""
+        DEPENDS colors_moderngekko
+        BUILD_BYPRODUCTS "${COLORS_MODULE_FILE}"
+        USES_TERMINAL_CONFIGURE TRUE
+        USES_TERMINAL_BUILD TRUE)
+
+    # -----------------------------------------------------------------------
+    # Convenience targets.
+    # -----------------------------------------------------------------------
+    add_custom_target(colors_recomp ALL
+        DEPENDS colors_moderngekko colors_game_module)
+
+    # The runner auto-discovers g<disc id>_recomp.<ext> next to its executable
+    # and under <user-dir>/StaticRecompModules.  Copy it to both, plus
+    # build/modules for scripts and manual experimentation.
+    add_custom_command(TARGET colors_recomp POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory
+                "${COLORS_RUNTIME_BUILD_DIR}" "${COLORS_MODULES_DIR}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${COLORS_MODULE_FILE}"
+                "${COLORS_RUNTIME_BUILD_DIR}/${COLORS_MODULE_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${COLORS_MODULE_FILE}"
+                "${COLORS_MODULES_DIR}/${COLORS_MODULE_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}"
+        COMMENT "Staging ${COLORS_MODULE_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX} beside the runner"
+        VERBATIM)
+
+    add_custom_target(run-colors
+        DEPENDS colors_recomp
+        COMMAND "${CMAKE_SOURCE_DIR}/tools/run_moderngekko.sh" "${CMAKE_BINARY_DIR}"
+        USES_TERMINAL)
+
+    message(STATUS "ColorsRecomp: ModernGekko runtime")
+    message(STATUS "  source:    ${CMAKE_SOURCE_DIR}")
+    message(STATUS "  game:      ${COLORS_GAME_ID}")
+    message(STATUS "  chunks:    ${COLORS_CHUNK_COUNT}")
+    message(STATUS "  jobs:      runtime=${COLORS_RUNTIME_JOBS}, module=${COLORS_MODULE_JOBS}")
+    message(STATUS "  targets:   colors_recomp (default), run-colors")
+
+    # The ordinary ModernGekko project below is configured only by the child
+    # ExternalProject.
+    return()
+endif()
+
+# ---------------------------------------------------------------------------
+# ModernGekko runtime (fork), built as the colors_moderngekko child project.
+# ---------------------------------------------------------------------------
 if(APPLE)
     project(ModernGekko LANGUAGES C CXX OBJCXX)
 else()

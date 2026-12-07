@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.20)
+project(colors_module_wrapper C)
+
+# ---------------------------------------------------------------------------
+# ColorsRecomp per-game module wrapper.
+#
+# The vendored ModernGekko module template owns the StaticRecomp ABI, the
+# chunk tables and the GXRuntime CPU objects; duplicating that glue here would
+# let the ABI drift.  Instead this wrapper adds the template as a subproject
+# and injects one small source file that batches several guest blocks per
+# chassis dispatch.  The template's own export is renamed so the override can
+# provide the real staticrecomp_get_module.
+#
+# The top-level build passes:
+#   COLORS_TEMPLATE_DIR   vendored module-template directory
+#   COLORS_BATCH_SOURCE   batched-dispatch override source
+#   COLORS_MODULE_TARGET  expected module target (g<game id>_recomp)
+# plus the template's usual GAME_ID/GENERATED_DIR/GXRUNTIME_DIR/... settings.
+# ---------------------------------------------------------------------------
+
+set(COLORS_TEMPLATE_DIR "" CACHE PATH
+    "Vendored ModernGekko module template directory")
+set(COLORS_BATCH_SOURCE "" CACHE FILEPATH
+    "Batched-dispatch override source")
+set(COLORS_MODULE_TARGET "" CACHE STRING
+    "Name of the module target to extend")
+
+if(NOT COLORS_TEMPLATE_DIR OR
+   NOT EXISTS "${COLORS_TEMPLATE_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR
+        "COLORS_TEMPLATE_DIR must name the vendored module template "
+        "(got '${COLORS_TEMPLATE_DIR}').")
+endif()
+if(NOT COLORS_BATCH_SOURCE OR NOT EXISTS "${COLORS_BATCH_SOURCE}")
+    message(FATAL_ERROR
+        "COLORS_BATCH_SOURCE must name batch_dispatch.c "
+        "(got '${COLORS_BATCH_SOURCE}').")
+endif()
+
+add_subdirectory("${COLORS_TEMPLATE_DIR}"
+                 "${CMAKE_CURRENT_BINARY_DIR}/template")
+
+if(NOT COLORS_MODULE_TARGET)
+    set(COLORS_MODULE_TARGET "g${GAME_ID}_recomp")
+endif()
+if(NOT TARGET "${COLORS_MODULE_TARGET}")
+    message(FATAL_ERROR
+        "Module template did not define target '${COLORS_MODULE_TARGET}'.")
+endif()
+
+# The template normally writes the shared library to its own build directory.
+# Keep the file where the top-level build expects it
+# (<module build dir>/g<game id>_recomp.<ext>).
+set_target_properties("${COLORS_MODULE_TARGET}" PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+target_sources("${COLORS_MODULE_TARGET}" PRIVATE "${COLORS_BATCH_SOURCE}")
+
+# Rename the template's export across the target; batch_dispatch.c #undefs the
+# macro at its top and defines the real, batching staticrecomp_get_module.
+target_compile_definitions("${COLORS_MODULE_TARGET}" PRIVATE
+    staticrecomp_get_module=colors_template_get_module)
