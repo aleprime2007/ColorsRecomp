@@ -8,6 +8,7 @@
 #include "Core/Boot/BootManager.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/Config/StaticRecompSettings.h"
 #include "Core/Core.h"
 #include "Core/HW/GBACore.h"
 #include "Core/HW/Memmap.h"
@@ -107,6 +108,59 @@ PowerPC::CPUCore SelectCPUCore() {
 #else
   return PowerPC::CPUCore::JIT64;
 #endif
+}
+
+// Static-recomp idle-loop skipping.
+//
+// A recompiled game runs its own OS scheduler, so when every guest thread is
+// blocked (typically waiting for the next VI field or decrementer tick) the
+// CPU sits in the kernel's idle thread spinning on __OSReschedule.  Emulating
+// that spin consumes the whole host core for no guest progress: the runtime
+// reaches the frame deadline by brute force instead of letting CoreTiming fast
+// forward to the next scheduled event.  Pointing the chassis at the idle
+// loop's post-reschedule PC turns those spins into CoreTiming::Idle() skips.
+//
+// The value is per-title (it names an address in the game image).  Sonic
+// Colors is the in-tree target; other titles can set COLORS_IDLE_PC (hex or
+// decimal, 0 disables) without a rebuild.
+u32 DefaultIdlePcForGame(const std::string& game_id) {
+  if (game_id == "SNCE8P")
+    return 0x803EBF50u;
+  return 0;
+}
+
+u32 ResolveIdlePc(const std::string& game_id) {
+  const char* env = std::getenv("COLORS_IDLE_PC");
+  if (env && *env) {
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(env, &end, 0);
+    return end != env ? static_cast<u32>(parsed) : 0;
+  }
+
+  // Keep the diagnostics faithful: a trace or lockstep replay observes the
+  // per-dispatch / per-block schedule, which idle skipping would change.
+  if (const char* trace = std::getenv("STATICRECOMP_TRACE_FILE"); trace && *trace)
+    return 0;
+  if (std::getenv("STATICRECOMP_DISPATCH_SAMPLES"))
+    return 0;
+  if (const char* lockstep = std::getenv("STATICRECOMP_LOCKSTEP");
+      lockstep && lockstep[0] != '0' && lockstep[0] != '\0')
+    return 0;
+
+  const u32 idle_pc = DefaultIdlePcForGame(game_id);
+  if (idle_pc != 0) {
+    // The module's batched dispatcher stops a batch at the same PC so the
+    // chassis sees it and performs the skip.  Publish the resolved value so
+    // both sides agree even when the default (not the environment) supplied it.
+    char buffer[16];
+    std::snprintf(buffer, sizeof(buffer), "0x%08X", idle_pc);
+#ifdef _WIN32
+    _putenv_s("COLORS_IDLE_PC", buffer);
+#else
+    setenv("COLORS_IDLE_PC", buffer, 1);
+#endif
+  }
+  return idle_pc;
 }
 } // namespace
 
@@ -658,6 +712,8 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   impl->platform->SetTitle(impl->title);
 
   Config::SetBase(Config::MAIN_CPU_CORE, SelectCPUCore());
+  Config::SetBase(Config::MAIN_STATICRECOMP_IDLE_PC,
+                  ResolveIdlePc(impl->metadata.disc_id));
   if (!impl->config.graphics.backend.empty())
     Config::SetBase(Config::MAIN_GFX_BACKEND, impl->config.graphics.backend);
   else if (impl->config.headless)
