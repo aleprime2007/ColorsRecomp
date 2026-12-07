@@ -95,17 +95,3 @@ Batching is disabled automatically for REL modules, dispatch tracing
 (`STATICRECOMP_TRACE_FILE`), dispatch sampling
 (`STATICRECOMP_DISPATCH_SAMPLES`) and lockstep verification
 (`STATICRECOMP_LOCKSTEP`), which all assume one block per dispatch.
-
-### Idle-loop skipping
-
-A recompiled game runs its own OS scheduler. When every guest thread is
-blocked — normally waiting for the next VI field or decrementer tick — the
-kernel idle thread spins on `__OSReschedule`, and emulating that spin keeps the
-host CPU core busy for no guest progress. The runtime points the core at the
-idle loop's post-reschedule PC so `CoreTiming::Idle()` can fast-forward to the
-next scheduled event instead. Sonic Colors (`SNCE8P`) is configured by default;
-the batch dispatcher stops at the same PC so the chassis performs the skip.
-
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `COLORS_IDLE_PC` | per-title (`SNCE8P`: `0x803EBF50`) | Idle-loop PC; `0` disables skipping, any other value overrides |

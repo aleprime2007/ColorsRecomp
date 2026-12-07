@@ -78,7 +78,6 @@ static ColorsDispatch g_template_dispatch;
 static bool g_batch_enabled;
 static s64 g_batch_cycles;
 static u32 g_batch_blocks;
-static u32 g_idle_pc;
 static int g_batch_slow;
 
 // Saved hook set, valid only between colors_hooks_install/restore.
@@ -207,12 +206,6 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
     ran = 1;
     ++blocks;
 
-    // Stop at the kernel idle loop's post-reschedule PC so the chassis can
-    // fast-forward the idle spin via CoreTiming::Idle() instead of emulating
-    // it for the rest of the slice.
-    if (g_idle_pc != 0 && ctx->pc == g_idle_pc)
-      break;
-
     // Stop before the chassis loses the ability to see a state change.
     if (ctx->exception || g_batch_slow)
       break;
@@ -304,7 +297,6 @@ static void colors_batch_init(const StaticRecompModuleDesc* base)
                                         COLORS_BATCH_BLOCKS_DEFAULT,
                                         COLORS_BATCH_BLOCKS_MIN,
                                         COLORS_BATCH_BLOCKS_MAX);
-  g_idle_pc = (u32)colors_env_long("COLORS_IDLE_PC", 0, 0, 0xFFFFFFFFl);
   g_batch_enabled = colors_batch_should_enable(base);
 }
 

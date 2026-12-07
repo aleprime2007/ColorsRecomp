@@ -10,9 +10,6 @@
 #   MODERNGEKKO_USER    ModernGekko user directory (default: <build>/moderngekko-user)
 #   MODERNGEKKO_MODULE  explicit module path (default: module beside the runner)
 #   MODERNGEKKO_EXTRA   extra runner arguments (word-split) appended
-#
-# The runtime skips the game's OS idle-loop spin for Sonic Colors by default
-# (COLORS_IDLE_PC=0x803EBF50); set COLORS_IDLE_PC=0 to disable it.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)

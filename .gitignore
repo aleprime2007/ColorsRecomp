@@ -1,5 +1,11 @@
-/build*/
-/.experiments/
+*.log
+/*_old.*
 /database/.setup_done.flag
 /database/titles.txt
+/build*/
+/.experiments/
 /extern/wit/
+/.vscode/
+/game/
+/recompiled/
+/*_old/
