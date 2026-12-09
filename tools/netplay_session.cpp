@@ -107,11 +107,6 @@ public:
 
   bool ConnectionLost() const { return m_connection_lost.load(); }
 
-  void ClearReadyState() {
-    if (m_client)
-      m_client->SetReady(false);
-  }
-
   void BootGame(const std::string &,
                 std::unique_ptr<BootSessionData> boot_session_data) override {
     std::lock_guard lock(m_mutex);
@@ -368,17 +363,9 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
       last_refresh = now;
     }
 
-    const std::vector<NetPlay::Player> players = client.GetPlayersSnapshot();
-    const NetPlay::PadMappingArray wiimote_mapping =
-        client.GetWiimoteMappingSnapshot();
-    const u8 assigned = client.GetAssignedControllerCount();
-    if (assigned > 0 && options.controllers.size() > assigned) {
-      options.controllers.resize(assigned);
-      frontend_config.controllers = options.controllers;
-      frontend_config.controller = options.controllers.front();
-      std::string ignored;
-      SaveConfig(runtime_config.user_directory, frontend_config, &ignored);
-    }
+    const std::vector<const NetPlay::Player *> players = client.GetPlayers();
+    const NetPlay::PadMappingArray pad_mapping = client.GetPadMapping();
+    const NetPlay::PadMappingArray wiimote_mapping = client.GetWiimoteMapping();
 
     if (ui.TakeStartRequest())
       client.StartGame(runtime_config.game_root.string() + "/sys/main.dol");
@@ -409,24 +396,31 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
                 server && options.buffer == "auto" ? " (auto)" : "");
     ImGui::Separator();
 
-    if (ImGui::BeginTable("players", 5,
+    if (ImGui::BeginTable("players", 4,
                           ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
       ImGui::TableSetupColumn("Player");
       ImGui::TableSetupColumn("Ping");
       ImGui::TableSetupColumn("Controllers");
       ImGui::TableSetupColumn("Game");
-      ImGui::TableSetupColumn("Ready");
       ImGui::TableHeadersRow();
-      for (const NetPlay::Player &player : players) {
+      for (const NetPlay::Player *player : players) {
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
-        ImGui::TextUnformatted(player.name.c_str());
+        const bool is_local = client.IsLocalPlayer(player->pid);
+        ImGui::Text("%s%s", player->name.c_str(), is_local ? " (you)" : "");
         ImGui::TableSetColumnIndex(1);
-        ImGui::Text("%u ms", player.ping);
+        ImGui::Text("%u ms", player->ping);
         ImGui::TableSetColumnIndex(2);
         std::string slots;
+        for (std::size_t i = 0; i < pad_mapping.size(); ++i) {
+          if (pad_mapping[i] != player->pid)
+            continue;
+          if (!slots.empty())
+            slots += ", ";
+          slots += "Pad " + std::to_string(i + 1);
+        }
         for (std::size_t i = 0; i < wiimote_mapping.size(); ++i) {
-          if (wiimote_mapping[i] != player.pid)
+          if (wiimote_mapping[i] != player->pid)
             continue;
           if (!slots.empty())
             slots += ", ";
@@ -435,27 +429,19 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
         ImGui::TextUnformatted(slots.empty() ? "None" : slots.c_str());
         ImGui::TableSetColumnIndex(3);
         ImGui::TextUnformatted(
-            player.game_status == NetPlay::SyncIdentifierComparison::SameGame
+            player->game_status == NetPlay::SyncIdentifierComparison::SameGame
                 ? "Match"
                 : "Mismatch");
-        ImGui::TableSetColumnIndex(4);
-        ImGui::TextUnformatted(player.ready ? "Ready" : "Not ready");
       }
       ImGui::EndTable();
     }
 
     ImGui::Spacing();
     ImGui::TextUnformatted("Local sideways Wii Remotes");
-    std::size_t total_assigned = 0;
-    for (const NetPlay::Player &player : players)
-      total_assigned += player.controller_count;
-    const std::size_t local_limit =
-        std::min<std::size_t>(4, assigned + 4 - total_assigned);
     for (const ControllerOption &controller : available) {
       bool selected =
           std::ranges::contains(options.controllers, controller.device);
-      ImGui::BeginDisabled(!selected &&
-                           options.controllers.size() >= local_limit);
+      ImGui::BeginDisabled(!selected && options.controllers.size() >= 4);
       if (ImGui::Checkbox(controller.label.c_str(), &selected)) {
         if (selected)
           options.controllers.push_back(controller.device);
@@ -464,37 +450,24 @@ bool RunLobbyWindow(RuntimeConfig &runtime_config,
         frontend_config.controllers = options.controllers;
         frontend_config.controller = options.controllers.front();
         std::string error;
-        if (GenerateControllerConfig(runtime_config.user_directory,
-                                     options.controllers, &error) &&
-            SaveConfig(runtime_config.user_directory, frontend_config,
-                       &error)) {
-          client.SetLocalControllerCount(
-              static_cast<u8>(options.controllers.size()));
-          client.SetReady(false);
+        if (!GenerateControllerConfig(runtime_config.user_directory,
+                                      options.controllers, &error) ||
+            !SaveConfig(runtime_config.user_directory, frontend_config,
+                        &error)) {
+          ui.AppendChat(error);
         }
       }
       ImGui::EndDisabled();
     }
 
-    const auto local_player =
-        std::ranges::find_if(players, [&](const NetPlay::Player &player) {
-          return client.IsLocalPlayer(player.pid);
-        });
-    const bool local_ready =
-        local_player != players.end() && local_player->ready;
-    if (ImGui::Button(local_ready ? "Not Ready" : "Ready", ImVec2(140, 38)))
-      client.SetReady(!local_ready);
-
     if (server) {
-      ImGui::SameLine();
-      const bool can_start = server->CanStart();
+      const bool can_start = client.DoAllPlayersHaveGame();
       ImGui::BeginDisabled(!can_start);
       if (ImGui::Button("Start", ImVec2(140, 38)))
         server->RequestStartGame();
       ImGui::EndDisabled();
       if (!can_start)
-        ImGui::TextDisabled(
-            "Two controller slots and every machine ready are required");
+        ImGui::TextDisabled("Every player must have the same game");
     }
 
     const std::string status = ui.Status();
@@ -547,11 +520,6 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
     UICommon::Shutdown();
     return static_cast<int>(NetplayExitCode::InvalidConfiguration);
   }
-  std::cerr << "netplay: validating compatibility\n";
-  NetPlay::SetCompatibilityFingerprint(
-      CompatibilityFingerprint(runtime_config, *inspected.metadata));
-  std::cerr << "netplay: compatibility validated\n";
-
   SessionUI ui(game);
   const NetPlay::NetTraversalConfig direct{};
   std::unique_ptr<NetPlay::NetPlayServer> server;
@@ -568,26 +536,21 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
       return static_cast<int>(NetplayExitCode::Failed);
     }
     server->SetHostInputAuthority(false);
-    server->SetAdaptiveBuffer(options.buffer == "auto");
     if (options.buffer != "auto")
       server->AdjustPadBufferSize(
           static_cast<unsigned int>(std::stoul(options.buffer)));
     server->ChangeGame(game->GetSyncIdentifier(),
                        inspected.metadata->game_name);
     client = std::make_unique<NetPlay::NetPlayClient>(
-        "127.0.0.1", server->GetPort(), &ui, options.nickname, direct,
-        static_cast<u8>(options.controllers.size()));
+        "127.0.0.1", server->GetPort(), &ui, options.nickname, direct);
   } else {
     std::cerr << "netplay: connecting to " << options.address << ':'
               << options.port << '\n';
     client = std::make_unique<NetPlay::NetPlayClient>(
-        options.address, options.port, &ui, options.nickname, direct,
-        static_cast<u8>(options.controllers.size()));
+        options.address, options.port, &ui, options.nickname, direct);
   }
 
   if (!client->IsConnected()) {
-    const NetPlay::ConnectionError connection_error =
-        client->GetConnectionError();
     const std::string error = ui.Error();
     if (!error.empty())
       std::cerr << "netplay: " << error << '\n';
@@ -595,22 +558,17 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
     server.reset();
     detail::SetExternalUICommon(false);
     UICommon::Shutdown();
-    switch (connection_error) {
-    case NetPlay::ConnectionError::VersionMismatch:
+    // The refactored NetPlay client reports the server's rejection text through
+    // the dialog interface; map it back onto the CLI's exit codes.
+    if (error.find("version") != std::string::npos)
       return static_cast<int>(NetplayExitCode::VersionMismatch);
-    case NetPlay::ConnectionError::CompatibilityMismatch:
-      return static_cast<int>(NetplayExitCode::CompatibilityMismatch);
-    case NetPlay::ConnectionError::RoomFull:
-      return static_cast<int>(NetplayExitCode::RoomFull);
-    case NetPlay::ConnectionError::GameRunning:
-      return static_cast<int>(NetplayExitCode::GameRunning);
-    case NetPlay::ConnectionError::ServerFull:
+    if (error.find("full") != std::string::npos)
       return static_cast<int>(NetplayExitCode::ServerFull);
-    case NetPlay::ConnectionError::NameTooLong:
+    if (error.find("running") != std::string::npos)
+      return static_cast<int>(NetplayExitCode::GameRunning);
+    if (error.find("Nickname") != std::string::npos)
       return static_cast<int>(NetplayExitCode::NicknameRejected);
-    case NetPlay::ConnectionError::NoError:
-      return static_cast<int>(NetplayExitCode::HostUnavailable);
-    }
+    return static_cast<int>(NetplayExitCode::HostUnavailable);
   }
   ui.SetClient(client.get());
   std::cerr << "netplay: connected; opening lobby\n";
@@ -634,7 +592,6 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
     client->Stop();
     client->StopGame();
     created.runtime.reset();
-    ui.ClearReadyState();
     if (run_result.error)
       result = 1;
     remain = !ui.ConnectionLost();

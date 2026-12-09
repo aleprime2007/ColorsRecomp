@@ -89,23 +89,6 @@ std::string DescriptorFingerprint(const ModernGekkoModuleDesc &descriptor) {
   HashRanges(*context, descriptor.chunk_ranges, descriptor.num_chunk_ranges);
   for (std::uint32_t i = 0; i < descriptor.num_chunk_ranges; ++i)
     HashU64(*context, descriptor.chunk_hashes[i]);
-  HashU32(*context, descriptor.num_rel_modules);
-  for (std::uint32_t i = 0; i < descriptor.num_rel_modules; ++i) {
-    const ModernGekkoRelModule &module = descriptor.rel_modules[i];
-    HashU32(*context, module.module_id);
-    HashU32(*context, module.version);
-    HashU32(*context, module.section_count);
-    HashU32(*context, module.section_info_offset);
-    HashU32(*context, module.file_size);
-    HashU32(*context, module.num_sections);
-    for (std::uint32_t j = 0; j < module.num_sections; ++j) {
-      const ModernGekkoRelSection &section = module.sections[j];
-      HashU32(*context, section.module_id);
-      HashU32(*context, section.section_index);
-      HashU32(*context, section.linked_start);
-      HashU32(*context, section.size);
-    }
-  }
   return Common::SHA1::DigestToString(context->Finish());
 }
 

@@ -30,10 +30,6 @@ typedef void (*PPCExternalWrite32)(CPUState* cpu, uint32_t address, uint32_t val
 typedef void* (*PPCExternalPointer)(CPUState* cpu, uint32_t address, uint32_t size);
 typedef void (*PPCInstructionFallback)(CPUState* cpu, uint32_t instruction, uint32_t address);
 typedef bool (*PPCHostCall)(CPUState* cpu, uint32_t address);
-typedef uint32_t (*PPCSPRRead)(CPUState* cpu, uint16_t spr, uint32_t address);
-typedef void (*PPCSPRWrite)(CPUState* cpu, uint16_t spr, uint32_t value, uint32_t address);
-typedef void (*PPCCacheControl)(CPUState* cpu, uint8_t operation, uint32_t address,
-                                uint32_t instruction_address);
 
 struct CPUState
 {
@@ -81,12 +77,8 @@ struct CPUState
     uint32_t ram_size;
     PPCExternalPointer external_pointer;
     int64_t downcount;
-    int64_t cycle_budget;
     uint8_t* exram;
     uint32_t exram_size;
-    PPCSPRRead spr_read;
-    PPCSPRWrite spr_write;
-    PPCCacheControl cache_control;
 };
 
 #ifdef __cplusplus

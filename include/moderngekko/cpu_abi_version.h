@@ -15,9 +15,9 @@
  * include two mutually exclusive headers in one translation unit.
  *
  * Version history:
- *   3 - external_pointer and downcount tail extensions.
- *   4 - cycle_budget, mirroring DolRecomp f0a86be, directly after downcount.
+ *   2 - downcount (guest-cycle charge accumulator) at the tail, matching
+ *       GXRuntime's ABI v2.
  */
-#define MODERNGEKKO_CPU_ABI_VERSION 4u
+#define MODERNGEKKO_CPU_ABI_VERSION 2u
 
 #endif

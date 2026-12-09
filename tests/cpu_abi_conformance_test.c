@@ -21,29 +21,26 @@ _Static_assert(GXRUNTIME_CPU_ABI_VERSION == MODERNGEKKO_CPU_ABI_VERSION,
                "vendor/dolphin pin and include/moderngekko/cpu_state.h must move "
                "together");
 
-/* The tail layout that ABI 4 fixed. `cycle_budget` mirrors the field DolRecomp
- * added to its generated-code CPUState in f0a86be; if it is missing or moves,
- * every field after it shifts and generated code writes to the wrong offsets. */
-_Static_assert(offsetof(CPUState, cycle_budget) > offsetof(CPUState, downcount),
-               "cycle_budget must follow downcount");
-_Static_assert(offsetof(CPUState, exram) > offsetof(CPUState, cycle_budget),
-               "cycle_budget must sit between downcount and exram");
-_Static_assert(sizeof(((CPUState*)0)->cycle_budget) == 8u,
-               "cycle_budget is s64 in DolRecomp's generated-code prefix");
+/* The tail layout of ABI v2: the DolRecomp prefix is mirrored exactly, then
+ * GXRuntime adds external_pointer and the downcount guest-cycle accumulator.
+ * Generated code subtracts each block's cost from downcount, so the field must
+ * exist and stay 8 bytes wide; anything after it moves too. */
+_Static_assert(offsetof(CPUState, external_pointer) > offsetof(CPUState, ram_size),
+               "external_pointer must remain a tail extension");
+_Static_assert(offsetof(CPUState, downcount) > offsetof(CPUState, external_pointer),
+               "downcount must follow external_pointer");
 _Static_assert(sizeof(((CPUState*)0)->downcount) == 8u,
                "downcount is s64 in DolRecomp's generated-code prefix");
+_Static_assert(offsetof(CPUState, exram) > offsetof(CPUState, downcount),
+               "exram must follow downcount");
+_Static_assert(offsetof(CPUState, exram_size) > offsetof(CPUState, exram),
+               "exram_size must follow exram");
 
 /* The prefix generated code indexes directly. */
 _Static_assert(offsetof(CPUState, gpr) == 0,
                "generated code expects CPUState.gpr at offset 0");
 _Static_assert(offsetof(CPUState, fpr) > offsetof(CPUState, gpr),
                "CPUState register prefix order changed");
-_Static_assert(offsetof(CPUState, external_pointer) > offsetof(CPUState, ram_size),
-               "external_pointer must remain a tail extension");
-_Static_assert(offsetof(CPUState, spr_read) > offsetof(CPUState, exram_size),
-               "SPR callbacks must follow the exram pair");
-_Static_assert(offsetof(CPUState, cache_control) > offsetof(CPUState, spr_write),
-               "cache_control must remain the final field");
 
 int main(void)
 {

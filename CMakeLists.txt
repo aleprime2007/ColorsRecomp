@@ -478,6 +478,23 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
     set(ENABLE_WAYLAND ON CACHE BOOL "" FORCE)
     set(ENABLE_EGL OFF CACHE BOOL "" FORCE)
     set(USE_SYSTEM_SDL3 OFF CACHE BOOL "" FORCE)
+    # ENET detection in the fork switched to pkg-config; a build tree
+    # configured before that change has ENET_TYPE=Bundled cached and would
+    # otherwise abort.  Pin the vendored copy so both fresh and incremental
+    # trees agree.
+    set(USE_SYSTEM_ENET OFF CACHE STRING "" FORCE)
+    # Dolphin's CMake probes X11/Wayland and creates PkgConfig:: imported
+    # targets inside its own directory scope; imported targets are not visible
+    # in the parent directory, so the runner would silently build without any
+    # window platform (Runtime::Create then fails with "the requested Dolphin
+    # host platform is unavailable").  Probe again here.
+    find_package(PkgConfig REQUIRED)
+    if(ENABLE_X11 AND NOT TARGET PkgConfig::X11)
+        pkg_check_modules(X11 x11 IMPORTED_TARGET)
+    endif()
+    if(ENABLE_X11 AND NOT TARGET PkgConfig::XRANDR)
+        pkg_check_modules(XRANDR xrandr IMPORTED_TARGET)
+    endif()
     # SDL bundles its own copy of the macOS hidapi backend
     if(APPLE)
         set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
@@ -485,8 +502,16 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
     set(LINUX_LOCAL_DEV ON CACHE BOOL "" FORCE)
     set(DISTRIBUTOR "ModernGekko" CACHE STRING "" FORCE)
     add_subdirectory(vendor/dolphin EXCLUDE_FROM_ALL)
+    # StaticRecomp's chassis side needs the CPU runtime's exception helpers
+    # and the memory-write journal hooks.  The GXRuntime CPU implementation is
+    # a set of C translation units, so build them as one small static lib for
+    # the chassis (the per-game module compiles its own copy).
     add_library(moderngekko_gxruntime_core STATIC
-        vendor/dolphin/GXRuntime/src/core/cpu_exception.c)
+        vendor/dolphin/GXRuntime/src/core/cpu.c
+        vendor/dolphin/GXRuntime/src/core/cpu_interpreter.c
+        vendor/dolphin/GXRuntime/src/core/cpu_interpreter_table.c
+        vendor/dolphin/GXRuntime/src/core/cpu_interpreter_float.c
+        vendor/dolphin/GXRuntime/src/core/cpu_interpreter_integer.c)
     target_include_directories(moderngekko_gxruntime_core PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/GXRuntime/include")
     target_link_libraries(core PRIVATE moderngekko_gxruntime_core)
@@ -653,91 +678,6 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
             target_compile_definitions(moderngekko PRIVATE HAVE_XRANDR=1)
         endif()
         target_compile_definitions(moderngekko PRIVATE HAVE_X11=1)
-    endif()
-    if(TARGET PkgConfig::WAYLAND)
-        find_program(MODERNGEKKO_WAYLAND_SCANNER wayland-scanner
-            HINTS "${_moderngekko_sdk_usr}/bin" REQUIRED)
-        find_file(MODERNGEKKO_XDG_SHELL_XML xdg-shell.xml
-            HINTS "${_moderngekko_sdk_usr}/share/wayland-protocols/stable/xdg-shell"
-                  "/usr/share/wayland-protocols/stable/xdg-shell"
-            REQUIRED)
-        find_file(MODERNGEKKO_XDG_DECORATION_XML xdg-decoration-unstable-v1.xml
-            HINTS "${_moderngekko_sdk_usr}/share/wayland-protocols/unstable/xdg-decoration"
-                  "/usr/share/wayland-protocols/unstable/xdg-decoration"
-            REQUIRED)
-        find_file(MODERNGEKKO_IDLE_INHIBIT_XML idle-inhibit-unstable-v1.xml
-            HINTS "${_moderngekko_sdk_usr}/share/wayland-protocols/unstable/idle-inhibit"
-                  "/usr/share/wayland-protocols/unstable/idle-inhibit"
-            REQUIRED)
-        find_library(MODERNGEKKO_WAYLAND_CURSOR_LIBRARY wayland-cursor
-            HINTS "${_moderngekko_sdk_lib}" REQUIRED)
-        find_library(MODERNGEKKO_XKBCOMMON_LIBRARY xkbcommon
-            HINTS "${_moderngekko_sdk_lib}" REQUIRED)
-        set(_moderngekko_wayland_generated
-            "${CMAKE_CURRENT_BINARY_DIR}/generated/wayland")
-        set(_moderngekko_xdg_header
-            "${_moderngekko_wayland_generated}/xdg-shell-client-protocol.h")
-        set(_moderngekko_xdg_code
-            "${_moderngekko_wayland_generated}/xdg-shell-protocol.c")
-        set(_moderngekko_decoration_header
-            "${_moderngekko_wayland_generated}/xdg-decoration-client-protocol.h")
-        set(_moderngekko_decoration_code
-            "${_moderngekko_wayland_generated}/xdg-decoration-protocol.c")
-        set(_moderngekko_idle_inhibit_header
-            "${_moderngekko_wayland_generated}/idle-inhibit-unstable-v1-client-protocol.h")
-        set(_moderngekko_idle_inhibit_code
-            "${_moderngekko_wayland_generated}/idle-inhibit-unstable-v1-protocol.c")
-        add_custom_command(
-            OUTPUT "${_moderngekko_xdg_header}" "${_moderngekko_xdg_code}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory
-                    "${_moderngekko_wayland_generated}"
-            COMMAND "${MODERNGEKKO_WAYLAND_SCANNER}" client-header
-                    "${MODERNGEKKO_XDG_SHELL_XML}" "${_moderngekko_xdg_header}"
-            COMMAND "${MODERNGEKKO_WAYLAND_SCANNER}" private-code
-                    "${MODERNGEKKO_XDG_SHELL_XML}" "${_moderngekko_xdg_code}"
-            DEPENDS "${MODERNGEKKO_XDG_SHELL_XML}"
-            VERBATIM)
-        add_custom_command(
-            OUTPUT "${_moderngekko_decoration_header}" "${_moderngekko_decoration_code}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory
-                    "${_moderngekko_wayland_generated}"
-            COMMAND "${MODERNGEKKO_WAYLAND_SCANNER}" client-header
-                    "${MODERNGEKKO_XDG_DECORATION_XML}" "${_moderngekko_decoration_header}"
-            COMMAND "${MODERNGEKKO_WAYLAND_SCANNER}" private-code
-                    "${MODERNGEKKO_XDG_DECORATION_XML}" "${_moderngekko_decoration_code}"
-            DEPENDS "${MODERNGEKKO_XDG_DECORATION_XML}"
-            VERBATIM)
-        add_custom_command(
-            OUTPUT "${_moderngekko_idle_inhibit_header}" "${_moderngekko_idle_inhibit_code}"
-            COMMAND "${CMAKE_COMMAND}" -E make_directory
-                    "${_moderngekko_wayland_generated}"
-            COMMAND "${MODERNGEKKO_WAYLAND_SCANNER}" client-header
-                    "${MODERNGEKKO_IDLE_INHIBIT_XML}" "${_moderngekko_idle_inhibit_header}"
-            COMMAND "${MODERNGEKKO_WAYLAND_SCANNER}" private-code
-                    "${MODERNGEKKO_IDLE_INHIBIT_XML}" "${_moderngekko_idle_inhibit_code}"
-            DEPENDS "${MODERNGEKKO_IDLE_INHIBIT_XML}"
-            VERBATIM)
-        target_sources(moderngekko PRIVATE
-            vendor/dolphin/Source/Core/DolphinNoGUI/PlatformWayland.cpp
-            "${_moderngekko_xdg_code}"
-            "${_moderngekko_decoration_code}"
-            "${_moderngekko_idle_inhibit_code}")
-        target_include_directories(moderngekko PRIVATE
-            "${_moderngekko_wayland_generated}")
-        if(MODERNGEKKO_FRONTEND_SDK)
-            target_link_libraries(moderngekko PRIVATE
-                "${_moderngekko_sdk_lib}/libwayland-client.so")
-        else()
-            target_link_libraries(moderngekko PRIVATE PkgConfig::WAYLAND)
-        endif()
-        target_link_libraries(moderngekko PRIVATE
-            "${MODERNGEKKO_WAYLAND_CURSOR_LIBRARY}"
-            "${MODERNGEKKO_XKBCOMMON_LIBRARY}")
-        target_compile_definitions(moderngekko PRIVATE HAVE_WAYLAND=1)
-        target_compile_definitions(videovulkan PRIVATE HAVE_WAYLAND=1)
-        if(MODERNGEKKO_FRONTEND_SDK)
-            target_link_directories(moderngekko PRIVATE "${_moderngekko_sdk_lib}")
-        endif()
     endif()
 endif()
 if(MODERNGEKKO_ENABLE_DYNAMIC_MODULES)

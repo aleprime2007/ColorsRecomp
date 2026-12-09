@@ -18,9 +18,12 @@
 // The CPUState ABI exposes no view of ppc.Exceptions or the chassis' verified
 // chunk set, so the batch instead ends whenever it crosses code that could
 // change either.  Fault-capable hooks are wrapped for the duration of a batch:
-// any external (MMU/MMIO) access, instruction fallback, cache operation, or
-// handled HLE call marks the batch "slow" and it stops after the current block.
-// A guest exception (ctx->exception) also ends the batch.
+// any external (MMU/MMIO) access, instruction fallback, or handled HLE call
+// marks the batch "slow" and it stops after the current block.  A guest
+// exception (ctx->exception) also ends the batch.  Gather-pipe (GX FIFO)
+// writes are the exception: they are ordered, cannot fault, and are the bulk
+// of draw output, so batches continue across them (COLORS_BATCH_GX=0 opts
+// out).
 //
 // Known, deliberate scope limits
 // ------------------------------
@@ -28,17 +31,16 @@
 //     so batching cannot observe it.  The environment-configured
 //     STATICRECOMP_FALLBACK_RANGES list disables batching, and
 //     COLORS_BATCH_DISPATCH=0 restores exact per-block behaviour.
-//   * Modules that carry REL sections need per-dispatch address translation
-//     in the chassis, so batching is disabled for them.
 //   * Dispatch tracing and sampling assume one block per dispatch, so
 //     batching is disabled while either is active.
 //   * Lockstep verification also assumes one block per dispatch, so batching
 //     is disabled while STATICRECOMP_LOCKSTEP is enabled.
 //   * The chassis lazily verifies a chunk on its first dispatch.  A batch can
 //     run an unseen chunk before the chassis sees it.  Verification never
-//     fails for this title (fallback stays zero over long runs), and code
-//     invalidation goes through the wrapped cache-control hook, which ends
-//     the batch before the invalidated chunk is entered again.
+//     fails for this title (fallback stays zero over long runs); code
+//     invalidation itself reaches the chassis through the instruction-fallback
+//     hook (icbi/dcbi are not decoded natively), which ends the batch before
+//     the invalidated chunk is entered again.
 //
 // Build integration
 // -----------------
@@ -78,7 +80,10 @@ static ColorsDispatch g_template_dispatch;
 static bool g_batch_enabled;
 static s64 g_batch_cycles;
 static u32 g_batch_blocks;
+static u32 g_idle_pc;
 static int g_batch_slow;
+// Continue batches across gather-pipe (GX FIFO) writes; see colors_external_write.
+static bool g_batch_gx;
 
 // Saved hook set, valid only between colors_hooks_install/restore.
 typedef struct ColorsSavedHooks
@@ -89,7 +94,6 @@ typedef struct ColorsSavedHooks
   PPCExternalWrite32 external_write32;
   PPCInstructionFallback instruction_fallback;
   PPCHostCall host_call;
-  PPCCacheControl cache_control;
 } ColorsSavedHooks;
 
 static ColorsSavedHooks g_saved_hooks;
@@ -107,6 +111,16 @@ static u64 colors_external_read(CPUState* cpu, u32 ea, u8 size)
 
 static void colors_external_write(CPUState* cpu, u32 ea, u64 value, u8 size)
 {
+  // The gather-pipe page (0xCC008000) is ordinary ordered MMIO: GPFifo appends
+  // to its buffer synchronously and cannot raise a guest exception, so there
+  // is no chassis-visible state to re-check before the next block.  Draw
+  // output is the bulk of MMIO on this title, so keeping the batch alive
+  // across it matters; every other external write still ends the batch.
+  if (g_batch_gx && (ea & 0xFFFFF000u) == 0xCC008000u)
+  {
+    g_saved_hooks.external_write(cpu, ea, value, size);
+    return;
+  }
   g_batch_slow = 1;
   g_saved_hooks.external_write(cpu, ea, value, size);
 }
@@ -129,12 +143,6 @@ static void colors_instruction_fallback(CPUState* cpu, u32 raw, u32 cia)
   g_saved_hooks.instruction_fallback(cpu, raw, cia);
 }
 
-static void colors_cache_control(CPUState* cpu, u8 operation, u32 ea, u32 cia)
-{
-  g_batch_slow = 1;
-  g_saved_hooks.cache_control(cpu, operation, ea, cia);
-}
-
 static bool colors_host_call(CPUState* cpu, u32 address)
 {
   const bool handled = g_saved_hooks.host_call(cpu, address);
@@ -153,7 +161,6 @@ static void colors_hooks_install(CPUState* cpu)
   g_saved_hooks.external_write32 = cpu->external_write32;
   g_saved_hooks.instruction_fallback = cpu->instruction_fallback;
   g_saved_hooks.host_call = cpu->host_call;
-  g_saved_hooks.cache_control = cpu->cache_control;
 
   if (cpu->external_read)
     cpu->external_read = colors_external_read;
@@ -167,8 +174,6 @@ static void colors_hooks_install(CPUState* cpu)
     cpu->instruction_fallback = colors_instruction_fallback;
   if (cpu->host_call)
     cpu->host_call = colors_host_call;
-  if (cpu->cache_control)
-    cpu->cache_control = colors_cache_control;
 }
 
 static void colors_hooks_restore(CPUState* cpu)
@@ -179,7 +184,6 @@ static void colors_hooks_restore(CPUState* cpu)
   cpu->external_write32 = g_saved_hooks.external_write32;
   cpu->instruction_fallback = g_saved_hooks.instruction_fallback;
   cpu->host_call = g_saved_hooks.host_call;
-  cpu->cache_control = g_saved_hooks.cache_control;
 }
 
 // --------------------------------------------------------------------------
@@ -205,6 +209,12 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
       break;
     ran = 1;
     ++blocks;
+
+    // Stop at the kernel idle loop's post-reschedule PC so the chassis can
+    // fast-forward the idle spin via CoreTiming::Idle() instead of emulating
+    // it for the rest of the slice.
+    if (g_idle_pc != 0 && ctx->pc == g_idle_pc)
+      break;
 
     // Stop before the chassis loses the ability to see a state change.
     if (ctx->exception || g_batch_slow)
@@ -280,9 +290,7 @@ static bool colors_batch_should_enable(const StaticRecompModuleDesc* base)
   const char* lockstep = getenv("STATICRECOMP_LOCKSTEP");
   if (lockstep && lockstep[0] != '0' && lockstep[0] != '\0')
     return false;
-  // REL modules need chassis-side address translation around every dispatch.
-  if (base->num_rel_modules != 0)
-    return false;
+  (void)base;
   return true;
 }
 
@@ -297,6 +305,8 @@ static void colors_batch_init(const StaticRecompModuleDesc* base)
                                         COLORS_BATCH_BLOCKS_DEFAULT,
                                         COLORS_BATCH_BLOCKS_MIN,
                                         COLORS_BATCH_BLOCKS_MAX);
+  g_idle_pc = (u32)colors_env_long("COLORS_IDLE_PC", 0, 0, 0xFFFFFFFFl);
+  g_batch_gx = !colors_env_disabled("COLORS_BATCH_GX");
   g_batch_enabled = colors_batch_should_enable(base);
 }
 

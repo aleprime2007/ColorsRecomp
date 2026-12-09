@@ -8,6 +8,7 @@
 #include "Core/Boot/BootManager.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/Config/StaticRecompSettings.h"
 #include "Core/Core.h"
 #include "Core/HW/GBACore.h"
 #include "Core/HW/Memmap.h"
@@ -15,7 +16,6 @@
 #include "Core/NetPlay/NetPlayClient.h"
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/PowerPC.h"
-#include "Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h"
 #include "Core/State.h"
 #include "Core/System.h"
 #include "DolphinNoGUI/Platform.h"
@@ -47,9 +47,6 @@
 #include <utility>
 
 namespace {
-static_assert(sizeof(ModernGekkoModuleDesc) == sizeof(StaticRecompModuleDesc));
-static_assert(offsetof(ModernGekkoModuleDesc, chunk_hashes) ==
-              offsetof(StaticRecompModuleDesc, chunk_hashes));
 std::mutex s_runtime_mutex;
 bool s_runtime_active = false;
 Platform *s_platform = nullptr;
@@ -57,42 +54,11 @@ std::string s_window_title;
 bool s_show_fps_in_title = true;
 bool s_external_ui_common = false;
 std::unique_ptr<BootSessionData> s_boot_session_data;
-u64 s_previous_net_wait_ns = 0;
-double s_net_wait_ms_per_second = 0.0;
-std::chrono::steady_clock::time_point s_previous_net_wait_sample;
 
 std::string FormatWindowTitle(const std::string &title, double fps) {
   if (!std::isfinite(fps) || fps < 0.0)
     fps = 0.0;
-  const auto now = std::chrono::steady_clock::now();
-  std::string formatted_title = fmt::format("{} | {:.1f} FPS", title, fps);
-  const NetPlay::InputWaitTelemetry telemetry =
-      NetPlay::NetPlayClient::GetInputWaitTelemetry();
-  if (!telemetry.active) {
-    s_previous_net_wait_ns = 0;
-    s_net_wait_ms_per_second = 0.0;
-    s_previous_net_wait_sample = {};
-    return formatted_title;
-  }
-  if (s_previous_net_wait_sample.time_since_epoch().count() == 0) {
-    s_previous_net_wait_sample = now;
-    s_previous_net_wait_ns = telemetry.total_wait_ns;
-  } else if (telemetry.total_wait_ns < s_previous_net_wait_ns) {
-    s_previous_net_wait_sample = now;
-    s_previous_net_wait_ns = telemetry.total_wait_ns;
-    s_net_wait_ms_per_second = 0.0;
-  } else if (now - s_previous_net_wait_sample >=
-             std::chrono::milliseconds(500)) {
-    const double seconds =
-        std::chrono::duration<double>(now - s_previous_net_wait_sample).count();
-    s_net_wait_ms_per_second =
-        static_cast<double>(telemetry.total_wait_ns - s_previous_net_wait_ns) /
-        1000000.0 / seconds;
-    s_previous_net_wait_sample = now;
-    s_previous_net_wait_ns = telemetry.total_wait_ns;
-  }
-  return fmt::format("{} | Net wait {:.1f} ms/s | Buffer {}", formatted_title,
-                     s_net_wait_ms_per_second, telemetry.buffer_size);
+  return fmt::format("{} | {:.1f} FPS", title, fps);
 }
 
 PowerPC::CPUCore SelectCPUCore() {
@@ -107,6 +73,60 @@ PowerPC::CPUCore SelectCPUCore() {
 #else
   return PowerPC::CPUCore::JIT64;
 #endif
+}
+
+// Static-recomp idle-loop skipping.
+//
+// A recompiled game runs its own OS scheduler, so when every guest thread is
+// blocked (typically waiting for the next VI field or decrementer tick) the
+// CPU sits in the kernel's idle thread spinning on __OSReschedule.  Emulating
+// that spin consumes the whole host core for no guest progress: the runtime
+// reaches the frame deadline by brute force instead of letting CoreTiming fast
+// forward to the next scheduled event.  Pointing the chassis at the idle
+// loop's post-reschedule PC turns those spins into CoreTiming::Idle() skips.
+//
+// The value is per-title (it names an address in the game image).  Sonic
+// Colors is the in-tree target; other titles can set COLORS_IDLE_PC (hex or
+// decimal, 0 disables) without a rebuild.
+u32 DefaultIdlePcForGame(const std::string &game_id) {
+  if (game_id == "SNCE8P")
+    return 0x803EBF50u;
+  return 0;
+}
+
+u32 ResolveIdlePc(const std::string &game_id) {
+  const char *env = std::getenv("COLORS_IDLE_PC");
+  if (env && *env) {
+    char *end = nullptr;
+    const unsigned long parsed = std::strtoul(env, &end, 0);
+    return end != env ? static_cast<u32>(parsed) : 0;
+  }
+
+  // Keep the diagnostics faithful: a trace or lockstep replay observes the
+  // per-dispatch / per-block schedule, which idle skipping would change.
+  if (const char *trace = std::getenv("STATICRECOMP_TRACE_FILE");
+      trace && *trace)
+    return 0;
+  if (std::getenv("STATICRECOMP_DISPATCH_SAMPLES"))
+    return 0;
+  if (const char *lockstep = std::getenv("STATICRECOMP_LOCKSTEP");
+      lockstep && lockstep[0] != '0' && lockstep[0] != '\0')
+    return 0;
+
+  const u32 idle_pc = DefaultIdlePcForGame(game_id);
+  if (idle_pc != 0) {
+    // The module's batched dispatcher stops a batch at the same PC so the
+    // chassis sees it and performs the skip.  Publish the resolved value so
+    // both sides agree even when the default (not the environment) supplied it.
+    char buffer[16];
+    std::snprintf(buffer, sizeof(buffer), "0x%08X", idle_pc);
+#ifdef _WIN32
+    _putenv_s("COLORS_IDLE_PC", buffer);
+#else
+    setenv("COLORS_IDLE_PC", buffer, 1);
+#endif
+  }
+  return idle_pc;
 }
 } // namespace
 
@@ -614,6 +634,17 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   }
   Config::SetBase(Config::MAIN_FULLSCREEN, impl->config.fullscreen);
 
+#if defined(HAVE_X11) && !defined(HAVE_WAYLAND)
+  // The vendored fork no longer ships the Wayland platform; run through
+  // XWayland rather than failing to start.
+  if (impl->config.window_system == WindowSystem::Wayland) {
+    std::fprintf(stderr,
+                 "[runtime] the Wayland platform is not built; using X11 "
+                 "(XWayland)\n");
+    impl->config.window_system = WindowSystem::X11;
+  }
+#endif
+
   if (impl->config.headless)
     impl->platform = Platform::CreateHeadlessPlatform();
 #ifdef _WIN32
@@ -658,6 +689,8 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   impl->platform->SetTitle(impl->title);
 
   Config::SetBase(Config::MAIN_CPU_CORE, SelectCPUCore());
+  Config::SetBase(Config::MAIN_STATICRECOMP_IDLE_PC,
+                  ResolveIdlePc(impl->metadata.disc_id));
   if (!impl->config.graphics.backend.empty())
     Config::SetBase(Config::MAIN_GFX_BACKEND, impl->config.graphics.backend);
   else if (impl->config.headless)
@@ -691,21 +724,22 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   Config::SetBase(Config::MAIN_INPUT_BACKGROUND_INPUT,
                   impl->config.input.background_input);
 
-  auto &jit = Core::System::GetInstance().GetJitInterface();
-  StaticRecompModuleSource recomp_source;
+  // The StaticRecomp core now owns module loading: it reads
+  // STATICRECOMP_MODULE, or falls back to the user directory's
+  // StaticRecompModules/g<game id>_recomp.  Model the runtime's DynamicPath
+  // source that way.
   if (impl->config.module.kind == ModuleSource::Kind::DynamicPath)
-    recomp_source =
-        StaticRecompModuleSource::Dynamic(impl->config.module.path.string());
+  {
+    const std::string module_path = impl->config.module.path.string();
+    setenv("STATICRECOMP_MODULE", module_path.c_str(), 1);
+  }
   else if (impl->config.module.kind == ModuleSource::Kind::AttachedDescriptor)
-    recomp_source = StaticRecompModuleSource::Attached(
-        reinterpret_cast<const StaticRecompModuleDesc *>(
-            impl->config.module.descriptor));
-  recomp_source.host_call = &ModManager::HostCall;
-  recomp_source.host_call_contains = &ModManager::HostCallContains;
-  recomp_source.host_call_range_contains =
-      &ModManager::HostCallRangeContains;
-  recomp_source.host_call_user = impl->mods.get();
-  jit.SetStaticRecompModuleSource(std::move(recomp_source));
+  {
+    // An in-process descriptor cannot be handed to the dlopen-based core.
+    return {{}, RuntimeError{RuntimeErrorCode::ModuleRejected,
+                             "attached descriptors are not supported by this "
+                             "StaticRecomp runtime build; use DynamicPath"}};
+  }
 
   s_runtime_active = true;
   s_platform = impl->platform.get();
