@@ -15,7 +15,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BUILD=${1:-"$ROOT/build"}
 
-EXE="$BUILD/moderngekko-build/moderngekko-run"
+EXE="$BUILD/moderngekko-build/ColorsRecomp"
 MODULE=${MODERNGEKKO_MODULE:-}
 if [ -z "$MODULE" ]; then
     MODULE=$(ls "$BUILD"/moderngekko-build/g*_recomp.so 2>/dev/null | head -n 1 || true)

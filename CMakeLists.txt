@@ -112,7 +112,7 @@ if(NOT COLORS_RUNTIME_ONLY)
     set(COLORS_MODULE_STAGE_DIR "${CMAKE_BINARY_DIR}/module-generated")
     set(COLORS_MODULES_DIR "${CMAKE_BINARY_DIR}/modules")
     set(COLORS_RUNNER
-        "${COLORS_RUNTIME_BUILD_DIR}/moderngekko-run${CMAKE_EXECUTABLE_SUFFIX}")
+        "${COLORS_RUNTIME_BUILD_DIR}/ColorsRecomp${CMAKE_EXECUTABLE_SUFFIX}")
     set(COLORS_MODULE_FILE
         "${COLORS_MODULE_BUILD_DIR}/${COLORS_MODULE_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
 
@@ -180,6 +180,7 @@ if(NOT COLORS_RUNTIME_ONLY)
         # recognisable while the underlying runtime is ModernGekko.
         -DMODERNGEKKO_FRONTEND_NAME=ColorsRecomp
         -DMODERNGEKKO_DEFAULT_WINDOW_TITLE=ColorsRecomp
+        -DMODERNGEKKO_RUNNER_OUTPUT_NAME=ColorsRecomp
         -DMODERNGEKKO_REQUIRED_DISC_ID=${COLORS_GAME_ID}
         -DCMAKE_INSTALL_PREFIX=${COLORS_RUNTIME_BUILD_DIR}/install)
     if(CMAKE_C_COMPILER)
@@ -391,7 +392,7 @@ set(MODERNGEKKO_FRONTEND_NAME "ModernGekko" CACHE STRING
     "Branded frontend display name")
 set(MODERNGEKKO_LAUNCHER_OUTPUT_NAME "ModernGekko" CACHE STRING
     "Launcher executable filename without a platform suffix")
-set(MODERNGEKKO_RUNNER_OUTPUT_NAME "moderngekko-run" CACHE STRING
+set(MODERNGEKKO_RUNNER_OUTPUT_NAME "ColorsRecomp" CACHE STRING
     "Runner executable filename without a platform suffix")
 set(MODERNGEKKO_USER_DIRECTORY_NAME "moderngekko" CACHE STRING
     "Frontend user directory name")

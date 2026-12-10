@@ -970,7 +970,7 @@ int PgoRun(const char* argv0, const fs::path& root, BuildOptions options,
     training_environment.Set(
         "LLVM_PROFILE_FILE",
         moderngekko::pgo::PathText(workspace.raw / (game.disc_id + "-%p.profraw")));
-    std::string run = Quote(SiblingExecutable(argv0, "moderngekko-run")) + " --game " +
+    std::string run = Quote(SiblingExecutable(argv0, "ColorsRecomp")) + " --game " +
                       Quote(root) + " --module " + Quote(*instrumented);
     for (const std::string& arg : options.runner_arguments)
       run += " " + Quote(arg);
@@ -1167,7 +1167,7 @@ int main(int argc, char** argv)
     return 1;
   if (command == "build")
     return 0;
-  std::string run = Quote(SiblingExecutable(argv[0], "moderngekko-run")) + " --game " +
+  std::string run = Quote(SiblingExecutable(argv[0], "ColorsRecomp")) + " --game " +
                     Quote(root) + " --module " + Quote(*module);
   for (const std::string& arg : options.runner_arguments)
     run += " " + Quote(arg);
