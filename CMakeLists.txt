@@ -229,7 +229,7 @@ if(NOT COLORS_RUNTIME_ONLY)
             ${COLORS_INNER_ENV}
             "${CMAKE_COMMAND}" --build "${COLORS_RUNTIME_BUILD_DIR}"
             --parallel "${COLORS_RUNTIME_JOBS}"
-            --target moderngekko-run moderngekko-module-info
+            --target ColorsRecomp moderngekko-module-info
         INSTALL_COMMAND ""
         UPDATE_COMMAND ""
         BUILD_BYPRODUCTS "${COLORS_RUNNER}"
@@ -717,7 +717,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
     else()
         message(FATAL_ERROR "No usable SDL3 target is available for the frontend")
     endif()
-    add_executable(moderngekko-run
+    add_executable(ColorsRecomp
         tools/moderngekko_run.cpp
         tools/netplay_compatibility.cpp
         tools/netplay_session.cpp
@@ -725,96 +725,96 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
         tools/dol_patch.cpp
         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdl3.cpp
         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdlrenderer3.cpp)
-    target_include_directories(moderngekko-run PRIVATE
+    target_include_directories(ColorsRecomp PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/tools"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Core"
         "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/GXRuntime/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Externals/imgui/imgui/backends")
     if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-        target_compile_definitions(moderngekko-run PRIVATE _ARCH_64=1)
+        target_compile_definitions(ColorsRecomp PRIVATE _ARCH_64=1)
     else()
-        target_compile_definitions(moderngekko-run PRIVATE _ARCH_32=1)
+        target_compile_definitions(ColorsRecomp PRIVATE _ARCH_32=1)
     endif()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x64|x86_64|amd64|AMD64")
-        target_compile_definitions(moderngekko-run PRIVATE _M_X86_64=1)
+        target_compile_definitions(ColorsRecomp PRIVATE _M_X86_64=1)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-        target_compile_definitions(moderngekko-run PRIVATE _M_ARM_64=1)
+        target_compile_definitions(ColorsRecomp PRIVATE _M_ARM_64=1)
     else()
-        target_compile_definitions(moderngekko-run PRIVATE _M_GENERIC=1)
+        target_compile_definitions(ColorsRecomp PRIVATE _M_GENERIC=1)
     endif()
     if(MODERNGEKKO_FRONTEND_SDK AND UNIX AND NOT APPLE AND
        MODERNGEKKO_PORTABLE_DEFAULT_GAME)
-        set_property(TARGET moderngekko-run PROPERTY
+        set_property(TARGET ColorsRecomp PROPERTY
             BUILD_WITH_INSTALL_RPATH TRUE)
     elseif(MODERNGEKKO_FRONTEND_SDK)
-        set_property(TARGET moderngekko-run PROPERTY BUILD_RPATH
+        set_property(TARGET ColorsRecomp PROPERTY BUILD_RPATH
             "${_moderngekko_sdk_lib}")
     endif()
-    target_link_libraries(moderngekko-run PRIVATE
+    target_link_libraries(ColorsRecomp PRIVATE
         ModernGekko::Runtime core uicommon imgui ${_moderngekko_sdl_target})
-    set_target_properties(moderngekko-run PROPERTIES
+    set_target_properties(ColorsRecomp PROPERTIES
         OUTPUT_NAME "${MODERNGEKKO_RUNNER_OUTPUT_NAME}")
-    target_compile_definitions(moderngekko-run PRIVATE
+    target_compile_definitions(ColorsRecomp PRIVATE
         MODERNGEKKO_RUNNER_NAME="${MODERNGEKKO_RUNNER_OUTPUT_NAME}"
         MODERNGEKKO_USER_DIRECTORY_NAME="${MODERNGEKKO_USER_DIRECTORY_NAME}")
     if(MODERNGEKKO_DEFAULT_WINDOW_TITLE)
-        target_compile_definitions(moderngekko-run PRIVATE
+        target_compile_definitions(ColorsRecomp PRIVATE
             MODERNGEKKO_DEFAULT_WINDOW_TITLE="${MODERNGEKKO_DEFAULT_WINDOW_TITLE}")
     endif()
     if(MODERNGEKKO_REQUIRED_DISC_ID)
-        target_compile_definitions(moderngekko-run PRIVATE
+        target_compile_definitions(ColorsRecomp PRIVATE
             MODERNGEKKO_REQUIRED_DISC_ID="${MODERNGEKKO_REQUIRED_DISC_ID}")
     endif()
     if(MODERNGEKKO_REQUIRED_DOL_SHA256)
-        target_compile_definitions(moderngekko-run PRIVATE
+        target_compile_definitions(ColorsRecomp PRIVATE
             MODERNGEKKO_REQUIRED_DOL_SHA256="${MODERNGEKKO_REQUIRED_DOL_SHA256}")
     endif()
     if(MODERNGEKKO_REQUIRED_REL_SHA256)
-        target_compile_definitions(moderngekko-run PRIVATE
+        target_compile_definitions(ColorsRecomp PRIVATE
             MODERNGEKKO_REQUIRED_REL_SHA256="${MODERNGEKKO_REQUIRED_REL_SHA256}")
     endif()
     if(MODERNGEKKO_REQUIRED_ASSETS_SHA256)
-        target_compile_definitions(moderngekko-run PRIVATE
+        target_compile_definitions(ColorsRecomp PRIVATE
             MODERNGEKKO_REQUIRED_ASSETS_SHA256="${MODERNGEKKO_REQUIRED_ASSETS_SHA256}")
     endif()
     if(MODERNGEKKO_PORTABLE_DEFAULT_GAME)
-        target_compile_definitions(moderngekko-run PRIVATE
+        target_compile_definitions(ColorsRecomp PRIVATE
             MODERNGEKKO_PORTABLE_DEFAULT_GAME=1)
     endif()
     if(MODERNGEKKO_GAMECUBE_CONTROLLERS)
-        target_compile_definitions(moderngekko-run PRIVATE
+        target_compile_definitions(ColorsRecomp PRIVATE
             MODERNGEKKO_GAMECUBE_CONTROLLERS=1)
     endif()
     if(MODERNGEKKO_USER_DIRECTORY_IN_DOCUMENTS)
-        target_compile_definitions(moderngekko-run PRIVATE
+        target_compile_definitions(ColorsRecomp PRIVATE
             MODERNGEKKO_USER_DIRECTORY_IN_DOCUMENTS=1)
     endif()
     if(MODERNGEKKO_DOL_PATCH_MANIFEST)
         get_filename_component(_moderngekko_dol_patch_name
             "${MODERNGEKKO_DOL_PATCH_MANIFEST}" NAME)
-        target_compile_definitions(moderngekko-run PRIVATE
+        target_compile_definitions(ColorsRecomp PRIVATE
             MODERNGEKKO_DOL_PATCH_MANIFEST="patches/${_moderngekko_dol_patch_name}")
     endif()
-    add_custom_command(TARGET moderngekko-run POST_BUILD
+    add_custom_command(TARGET ColorsRecomp POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory
                 "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Data/Sys"
-                "$<TARGET_FILE_DIR:moderngekko-run>/Sys")
+                "$<TARGET_FILE_DIR:ColorsRecomp>/Sys")
     if(MODERNGEKKO_DOL_PATCH_MANIFEST)
-        add_custom_command(TARGET moderngekko-run POST_BUILD
+        add_custom_command(TARGET ColorsRecomp POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E make_directory
-                    "$<TARGET_FILE_DIR:moderngekko-run>/patches"
+                    "$<TARGET_FILE_DIR:ColorsRecomp>/patches"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${MODERNGEKKO_DOL_PATCH_MANIFEST}"
-                    "$<TARGET_FILE_DIR:moderngekko-run>/patches/${_moderngekko_dol_patch_name}")
+                    "$<TARGET_FILE_DIR:ColorsRecomp>/patches/${_moderngekko_dol_patch_name}")
     endif()
     if(MODERNGEKKO_GAME_SETTINGS_OVERRIDE)
         get_filename_component(_moderngekko_settings_name
             "${MODERNGEKKO_GAME_SETTINGS_OVERRIDE}" NAME)
-        add_custom_command(TARGET moderngekko-run POST_BUILD
+        add_custom_command(TARGET ColorsRecomp POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${MODERNGEKKO_GAME_SETTINGS_OVERRIDE}"
-                    "$<TARGET_FILE_DIR:moderngekko-run>/Sys/GameSettings/${_moderngekko_settings_name}")
+                    "$<TARGET_FILE_DIR:ColorsRecomp>/Sys/GameSettings/${_moderngekko_settings_name}")
     endif()
 
     add_executable(moderngekko-launcher
@@ -899,10 +899,10 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
             "${_moderngekko_sdk_lib}")
     endif()
     if(UNIX AND NOT APPLE)
-        set_target_properties(moderngekko-run moderngekko-launcher PROPERTIES
+        set_target_properties(ColorsRecomp moderngekko-launcher PROPERTIES
             INSTALL_RPATH "$ORIGIN/lib")
     endif()
-    add_dependencies(moderngekko-launcher moderngekko-run)
+    add_dependencies(moderngekko-launcher ColorsRecomp)
 
     add_executable(moderngekko-port
         tools/moderngekko_port.cpp
@@ -916,7 +916,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
         target_compile_definitions(moderngekko-port PRIVATE
             MODERNGEKKO_DOLRECOMP_LLVM=1)
     endif()
-    add_dependencies(moderngekko-port dolrecomp moderngekko-run)
+    add_dependencies(moderngekko-port dolrecomp ColorsRecomp)
     # A custom target rather than POST_BUILD on moderngekko-port. POST_BUILD only
     # fires when its own target relinks, so bumping DolRecomp rebuilt the
     # recompiler while leaving the stale copy in place -- and moderngekko-port
@@ -944,7 +944,7 @@ if(WIN32)
     foreach(_moderngekko_windows_target
             moderngekko
             moderngekko-module-info
-            moderngekko-run
+            ColorsRecomp
             moderngekko-launcher
             moderngekko-port)
         if(TARGET ${_moderngekko_windows_target})

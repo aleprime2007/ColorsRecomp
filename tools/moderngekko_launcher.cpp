@@ -38,7 +38,7 @@ namespace
 #endif
 
 #ifndef MODERNGEKKO_RUNNER_FILENAME
-#define MODERNGEKKO_RUNNER_FILENAME "moderngekko-run"
+#define MODERNGEKKO_RUNNER_FILENAME "ColorsRecomp"
 #endif
 
 #ifndef MODERNGEKKO_USER_DIRECTORY_NAME
