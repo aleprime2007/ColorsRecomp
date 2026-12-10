@@ -945,6 +945,11 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   impl->platform->SetTitle(impl->title);
 
   Config::SetBase(Config::MAIN_CPU_CORE, SelectCPUCore());
+  // Dolphin's "Enable Dual Core" speedhack: put the CPU and the video backend
+  // on separate threads. The recompiled module runs as the CPU core, so it
+  // stays on the CPU thread while the GPU thread consumes the FIFO in parallel.
+  Config::SetBase(Config::MAIN_CPU_THREAD, true);
+  std::fprintf(stderr, "[runtime] dual core enabled (separate CPU/GPU threads)\n");
   Config::SetBase(Config::MAIN_STATICRECOMP_IDLE_PC,
                   ResolveIdlePc(impl->metadata.disc_id));
   if (!impl->config.graphics.backend.empty())
