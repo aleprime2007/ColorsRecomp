@@ -9,9 +9,13 @@
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Config/StaticRecompSettings.h"
+#include "Core/Config/WiimoteSettings.h"
 #include "Core/Core.h"
 #include "Core/HW/GBACore.h"
+#include "Core/HW/GCPad.h"
+#include "Core/HW/GCPadEmu.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/Wiimote.h"
 #include "Core/Host.h"
 #include "Core/NetPlay/NetPlayClient.h"
 #include "Core/PowerPC/JitInterface.h"
@@ -19,7 +23,11 @@
 #include "Core/State.h"
 #include "Core/System.h"
 #include "DolphinNoGUI/Platform.h"
+#include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
+#include "InputCommon/ControllerInterface/ControllerInterface.h"
+#include "InputCommon/ControllerInterface/CoreDevice.h"
 #include "InputCommon/ControllerInterface/Touch/InputOverrider.h"
+#include "InputCommon/InputConfig.h"
 #include "UICommon/UICommon.h"
 #include "VideoCommon/FrameDumper.h"
 #include "VideoCommon/PerformanceMetrics.h"
@@ -34,6 +42,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -42,9 +51,13 @@
 #include <fstream>
 #include <fmt/format.h>
 #include <mutex>
+#include <set>
+#include <span>
 #include <stop_token>
+#include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 std::mutex s_runtime_mutex;
@@ -127,6 +140,237 @@ u32 ResolveIdlePc(const std::string &game_id) {
 #endif
   }
   return idle_pc;
+}
+
+// ---------------------------------------------------------------------------
+// Automatic gamepad input
+//
+// Sonic Colors is a Wii title, but the recompiled runtime drives it through the
+// emulated GameCube pad.  The emulated Wii Remote is a per-title default in
+// Dolphin that the game would otherwise prefer; on this runtime it only adds
+// input plumbing the title never needs.  Turning it off leaves the GameCube
+// pad as the single controller, which is also what the keyboard defaults and
+// NetPlay pad buffers expect.
+//
+// The GameCube pad's default profile is keyboard-only.  To let a user plug in
+// an SDL gamepad without losing that keyboard profile, the SDL bindings are
+// appended to each existing expression with the logical-or operator rather
+// than replacing the expression or changing the pad's default device.
+// ---------------------------------------------------------------------------
+
+struct GamepadInputState {
+  // Controller qualifier assigned to GameCube pad 1..4. Empty means free.
+  std::array<std::string, 4> ports;
+  // Every device we have ever auto-bound, so later hotplug events can remove
+  // stale SDL terms without disturbing keyboard terms.
+  std::set<std::string> auto_devices;
+};
+
+struct GamepadBinding {
+  PadGroup group;
+  std::string_view control;
+  std::string_view sdl_control;
+};
+
+std::span<const GamepadBinding> GamepadBindings() {
+  // Nintendo face-button layout: the physical south/west/east/north buttons
+  // are A/B/X/Y. SDL's positional names keep this correct across devices.
+  static constexpr std::array<GamepadBinding, 23> bindings{{
+      {PadGroup::Buttons, GCPad::A_BUTTON, "Button S"},
+      {PadGroup::Buttons, GCPad::B_BUTTON, "Button W"},
+      {PadGroup::Buttons, GCPad::X_BUTTON, "Button E"},
+      {PadGroup::Buttons, GCPad::Y_BUTTON, "Button N"},
+      {PadGroup::Buttons, GCPad::Z_BUTTON, "Shoulder R"},
+      {PadGroup::Buttons, GCPad::START_BUTTON, "Start"},
+      {PadGroup::MainStick, "Up", "Left Y+"},
+      {PadGroup::MainStick, "Down", "Left Y-"},
+      {PadGroup::MainStick, "Left", "Left X-"},
+      {PadGroup::MainStick, "Right", "Left X+"},
+      {PadGroup::CStick, "Up", "Right Y+"},
+      {PadGroup::CStick, "Down", "Right Y-"},
+      {PadGroup::CStick, "Left", "Right X-"},
+      {PadGroup::CStick, "Right", "Right X+"},
+      {PadGroup::Triggers, GCPad::L_DIGITAL, "Trigger L"},
+      {PadGroup::Triggers, GCPad::R_DIGITAL, "Trigger R"},
+      {PadGroup::Triggers, GCPad::L_ANALOG, "Trigger L"},
+      {PadGroup::Triggers, GCPad::R_ANALOG, "Trigger R"},
+      {PadGroup::DPad, "Up", "Pad N"},
+      {PadGroup::DPad, "Down", "Pad S"},
+      {PadGroup::DPad, "Left", "Pad W"},
+      {PadGroup::DPad, "Right", "Pad E"},
+      {PadGroup::Rumble, "Motor", "Motor L"},
+  }};
+  return bindings;
+}
+
+std::string QuoteControlExpression(std::string expression) {
+  // Control names, and SDL device names, routinely contain spaces and
+  // punctuation. Backticks are the expression parser's fully-qualified
+  // control delimiter.
+  std::ranges::replace(expression, '`', '\'');
+  return "`" + expression + "`";
+}
+
+std::string MakeSdlControlExpression(const std::string &device,
+                                     std::string_view control) {
+  return QuoteControlExpression(device + ":" + std::string(control));
+}
+
+// Remove one exact top-level OR term, leaving every other term (including the
+// keyboard defaults) byte-for-byte intact.
+std::string RemoveExpressionTerm(const std::string &expression,
+                                 const std::string &term) {
+  std::vector<std::string> terms;
+  std::size_t start = 0;
+  while (true) {
+    const std::size_t separator = expression.find(" | ", start);
+    terms.push_back(expression.substr(
+        start, separator == std::string::npos ? std::string::npos
+                                              : separator - start));
+    if (separator == std::string::npos)
+      break;
+    start = separator + 3;
+  }
+
+  std::erase(terms, term);
+
+  std::string result;
+  for (const std::string &part : terms) {
+    if (!result.empty())
+      result += " | ";
+    result += part;
+  }
+  return result;
+}
+
+void ModifySdlBinding(ControllerEmu::ControlGroup *group,
+                      std::string_view control_name, const std::string &device,
+                      std::string_view sdl_control, bool add) {
+  if (!group)
+    return;
+
+  for (const auto &control : group->controls) {
+    if (std::string_view(control->name) != control_name)
+      continue;
+
+    const std::string binding =
+        MakeSdlControlExpression(device, sdl_control);
+    std::string expression = control->control_ref->GetExpression();
+    if (add) {
+      if (expression.find(binding) != std::string::npos)
+        return;
+      if (!expression.empty())
+        expression += " | ";
+      expression += binding;
+    } else {
+      expression = RemoveExpressionTerm(expression, binding);
+    }
+    control->control_ref->SetExpression(std::move(expression));
+    return;
+  }
+}
+
+void ApplyGamepadBindings(GCPad *pad, const std::string &device, bool add) {
+  if (!pad)
+    return;
+  for (const GamepadBinding &binding : GamepadBindings()) {
+    ModifySdlBinding(pad->GetGroup(binding.group), binding.control, device,
+                     binding.sdl_control, add);
+  }
+}
+
+bool IsVirtualGamepadName(std::string_view name) {
+  // Steam Input exposes a "Steam Virtual Gamepad" alongside the real device;
+  // binding both makes one physical pad fight itself for a port.
+  std::string lower(name);
+  std::ranges::transform(lower, lower.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return lower.find("virtual") != std::string::npos;
+}
+
+std::vector<std::string> ConnectedSdlGamepads() {
+  std::vector<std::string> devices;
+  for (const auto &device : g_controller_interface.GetAllDevices()) {
+    if (device->GetSource() != "SDL")
+      continue;
+    ciface::Core::DeviceQualifier qualifier;
+    qualifier.FromDevice(device.get());
+    if (IsVirtualGamepadName(qualifier.name))
+      continue;
+    devices.push_back(qualifier.ToString());
+  }
+  return devices;
+}
+
+void ApplyAutomaticGamepadMappings(GamepadInputState &state) {
+  if (!Pad::IsInitialized())
+    return;
+
+  InputConfig *config = Pad::GetConfig();
+  if (!config)
+    return;
+
+  const std::vector<std::string> gamepads = ConnectedSdlGamepads();
+
+  // Free the ports of controllers that are no longer connected.
+  for (std::string &assigned : state.ports) {
+    if (!assigned.empty() &&
+        std::ranges::find(gamepads, assigned) == gamepads.end())
+      assigned.clear();
+  }
+
+  // Remember every device we have bound so old SDL terms can be removed later.
+  for (const std::string &device : gamepads)
+    state.auto_devices.insert(device);
+
+  // Assign newly connected controllers to the lowest free port. Existing
+  // assignments are preserved, so connecting a second pad gives it port 2
+  // instead of letting it (or the enumeration order) take over port 1.
+  bool changed = false;
+  for (const std::string &device : gamepads) {
+    if (std::ranges::find(state.ports, device) != state.ports.end())
+      continue;
+    const auto free = std::ranges::find(state.ports, std::string{});
+    if (free == state.ports.end())
+      break;
+    *free = device;
+    changed = true;
+  }
+
+  // Rebuild the SDL terms on each pad: strip every auto-bound controller,
+  // then add the one assigned to this port. Keyboard terms are never touched.
+  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
+  const int pad_count =
+      std::min<int>(config->GetControllerCount(),
+                    static_cast<int>(state.ports.size()));
+  for (int i = 0; i < pad_count; ++i) {
+    auto *pad = static_cast<GCPad *>(config->GetController(i));
+    if (!pad)
+      continue;
+    for (const std::string &device : state.auto_devices)
+      ApplyGamepadBindings(pad, device, false);
+    const std::string &assigned =
+        state.ports[static_cast<std::size_t>(i)];
+    if (!assigned.empty())
+      ApplyGamepadBindings(pad, assigned, true);
+    pad->UpdateReferences(g_controller_interface);
+  }
+
+  if (changed) {
+    for (std::size_t i = 0; i < state.ports.size(); ++i) {
+      if (!state.ports[i].empty())
+        std::fprintf(stderr, "[input] gamepad port %zu: %s\n", i + 1,
+                     state.ports[i].c_str());
+    }
+  }
+}
+
+void DisableVirtualWiimotes() {
+  for (int i = 0; i < 5; ++i)
+    Config::SetBase(Config::GetInfoForWiimoteSource(i), WiimoteSource::None);
+  std::fprintf(stderr,
+               "[input] virtual Wii Remote disabled; using the GameCube pad\n");
 }
 } // namespace
 
@@ -527,6 +771,8 @@ struct Runtime::Impl {
   std::unique_ptr<Platform> platform;
   std::unique_ptr<ModManager> mods;
   Common::EventHook state_hook;
+  Common::EventHook gamepad_hotplug_hook;
+  GamepadInputState gamepad_state;
   bool ui_initialized = false;
   bool controllers_initialized = false;
   bool booted = false;
@@ -671,8 +917,18 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   }
 
   const WindowSystemInfo wsi = impl->platform->GetWindowSystemInfo();
+  // The recompiled title runs on the emulated GameCube pad; keep the per-title
+  // virtual Wii Remote out of the input path before Dolphin creates it.
+  DisableVirtualWiimotes();
   UICommon::InitControllers(wsi);
   impl->controllers_initialized = true;
+  // Append SDL bindings to the pad's keyboard defaults (never replacing them),
+  // and do the same when a controller is plugged in later. The state keeps
+  // each connected controller on the port it was first assigned to.
+  ApplyAutomaticGamepadMappings(impl->gamepad_state);
+  impl->gamepad_hotplug_hook =
+      g_controller_interface.RegisterDevicesChangedCallback(
+          [state = &impl->gamepad_state] { ApplyAutomaticGamepadMappings(*state); });
   EnsureAutomationDirectories(impl->config.automation.directory);
   if (!impl->config.automation.directory.empty()) {
     for (int port = 0; port < 4; ++port)
@@ -763,6 +1019,7 @@ Runtime::~Runtime() {
     }
     m_impl->automation_registered = false;
   }
+  m_impl->gamepad_hotplug_hook = {};
   m_impl->state_hook = {};
   if (m_impl->controllers_initialized)
     UICommon::ShutdownControllers();

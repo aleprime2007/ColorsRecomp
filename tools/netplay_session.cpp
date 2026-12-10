@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -30,6 +31,7 @@
 #include <ranges>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -44,6 +46,16 @@ struct ControllerOption {
   std::string device;
 };
 
+bool IsVirtualGamepadName(std::string_view name) {
+  // Steam Input publishes a "Steam Virtual Gamepad" for each physical pad.
+  // Listing both makes the same controller appear twice and occupy two ports.
+  std::string lower(name);
+  std::ranges::transform(lower, lower.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return lower.find("virtual") != std::string::npos;
+}
+
 std::vector<ControllerOption> EnumerateControllers() {
   std::vector<ControllerOption> result;
   std::unordered_map<std::string, int> device_ids;
@@ -56,7 +68,11 @@ std::vector<ControllerOption> EnumerateControllers() {
     const char *name_value = SDL_GetGamepadNameForID(joystick_id);
     const std::string name =
         name_value && *name_value ? name_value : "Unknown Controller";
+    // Keep the id counter in step with Dolphin's own SDL device ids, including
+    // the virtual entries we then skip.
     const int device_id = device_ids[name]++;
+    if (IsVirtualGamepadName(name))
+      continue;
     result.push_back({device_id == 0
                           ? name
                           : name + " (" + std::to_string(device_id + 1) + ")",
