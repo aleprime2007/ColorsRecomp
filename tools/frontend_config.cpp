@@ -74,12 +74,14 @@ std::string_view ControllerSectionPrefix() {
 } // namespace
 
 const std::vector<ResolutionOption> &SupportedResolutions() {
-  // Scale 0 is Dolphin's "Auto (integral)" mode: the internal render target
-  // follows the window/backbuffer size, picking the smallest integer multiple
-  // of the game's native resolution that covers it. The other entries pin a
-  // fixed 640x528 multiple.
+  // -1 renders the EFB at exactly the window's draw-rectangle size.
+  // 0 is Dolphin's "Auto (integral)" mode: the internal render target follows
+  // the window/backbuffer size, picking the smallest integer multiple of the
+  // game's native resolution that covers it. The remaining entries pin a fixed
+  // 640x528 multiple.
   static const std::vector<ResolutionOption> resolutions = {
-      {"Auto (window size)", 0},
+      {"Auto (window size)", -1},
+      {"Auto (integral)", 0},
       {"640x528", 1},   {"1280x720", 2},  {"1920x1080", 3},  {"2560x1440", 4},
       {"3840x2160", 6}, {"5120x2880", 8}, {"7680x4320", 12},
   };
@@ -208,8 +210,8 @@ ConfigResult LoadConfig(const fs::path &user_directory,
 
   return {.error = "unsupported Dolphin internal resolution '" +
                    config.resolution +
-                   "'; use Auto (window size), a listed display resolution, "
-                   "or an exact 640x528 multiple up to 12x"};
+                   "'; use Auto (window size), Auto (integral), a listed "
+                   "display resolution, or an exact 640x528 multiple up to 12x"};
 }
 
 bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
@@ -255,8 +257,9 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
     return false;
   }
   file << "# ModernGekko frontend settings\n"
-          "# 'Auto (window size)' makes Dolphin's internal render target follow\n"
-          "# the window; a listed resolution pins a fixed 640x528 multiple.\n"
+          "# 'Auto (window size)' renders at exactly the window's draw area;\n"
+          "# 'Auto (integral)' rounds up to an integer 640x528 multiple, and a\n"
+          "# listed resolution pins a fixed multiple.\n"
           "[Video]\n"
           "resolution="
        << config.resolution << '\n'

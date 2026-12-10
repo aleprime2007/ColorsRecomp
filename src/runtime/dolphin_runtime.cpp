@@ -958,12 +958,13 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
     Config::SetBase(Config::MAIN_GFX_BACKEND, std::string("Null"));
   if (impl->config.graphics.internal_resolution_scale) {
     const int efb_scale = *impl->config.graphics.internal_resolution_scale;
-    // 0 is Dolphin's auto-integral EFB scale: the internal render target follows
-    // the window/backbuffer size instead of staying at a fixed multiple.
     Config::SetBase(Config::GFX_EFB_SCALE, efb_scale);
-    if (efb_scale == 0) {
+    if (efb_scale == EFB_SCALE_EXACT_WINDOW) {
       std::fprintf(stderr,
-                   "[video] internal resolution: auto (follows window size)\n");
+                   "[video] internal resolution: exact window size\n");
+    } else if (efb_scale == EFB_SCALE_AUTO_INTEGRAL) {
+      std::fprintf(stderr,
+                   "[video] internal resolution: auto (integral)\n");
     }
   }
   Config::SetBase(Config::GFX_SHADER_CACHE, true);
