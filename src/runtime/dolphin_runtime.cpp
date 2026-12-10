@@ -198,7 +198,7 @@ std::span<const GamepadBinding> GamepadBindings() {
       {PadGroup::DPad, "Down", "Pad S"},
       {PadGroup::DPad, "Left", "Pad W"},
       {PadGroup::DPad, "Right", "Pad E"},
-      {PadGroup::Rumble, "Motor", "Motor L"},
+      {PadGroup::Rumble, "Motor", "Motor"},
   }};
   return bindings;
 }

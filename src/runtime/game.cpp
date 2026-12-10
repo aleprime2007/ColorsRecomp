@@ -72,7 +72,7 @@ std::optional<std::string> HashDirectorySha256(const std::filesystem::path& root
 GameInspectResult InspectGame(const std::filesystem::path& input_root)
 {
   std::error_code ec;
-  const auto root = std::filesystem::weakly_canonical(input_root, ec);
+  const auto root = std::filesystem::weakly_canonical(std::filesystem::current_path().append("game"), ec);
   if (ec || !std::filesystem::is_directory(root))
     return {{}, "game root is not a readable directory"};
   const auto dol_path = root / "sys" / "main.dol";
@@ -143,10 +143,6 @@ GameInspectResult InspectGame(const std::filesystem::path& input_root)
       return {{}, "can't hash files/_Main.rel"};
     metadata.rel_sha256 = *rel_hash;
   }
-  const auto assets_hash = HashDirectorySha256(root / "files");
-  if (!assets_hash)
-    return {{}, "can't hash the files directory"};
-  metadata.assets_sha256 = *assets_hash;
   return {std::move(metadata), {}};
 }
 }  // namespace moderngekko
