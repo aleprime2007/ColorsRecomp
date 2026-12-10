@@ -74,9 +74,12 @@ std::string_view ControllerSectionPrefix() {
 } // namespace
 
 const std::vector<ResolutionOption> &SupportedResolutions() {
-  // These are the output-resolution labels used by Dolphin's integer EFB
-  // scales.
+  // Scale 0 is Dolphin's "Auto (integral)" mode: the internal render target
+  // follows the window/backbuffer size, picking the smallest integer multiple
+  // of the game's native resolution that covers it. The other entries pin a
+  // fixed 640x528 multiple.
   static const std::vector<ResolutionOption> resolutions = {
+      {"Auto (window size)", 0},
       {"640x528", 1},   {"1280x720", 2},  {"1920x1080", 3},  {"2560x1440", 4},
       {"3840x2160", 6}, {"5120x2880", 8}, {"7680x4320", 12},
   };
@@ -96,7 +99,7 @@ ConfigResult LoadConfig(const fs::path &user_directory,
   const fs::path path = user_directory / "config.ini";
   if (!fs::exists(path) && create_if_missing) {
     std::string error;
-    if (!SaveConfig(user_directory, "1920x1080", true, {}, &error))
+    if (!SaveConfig(user_directory, "Auto (window size)", true, {}, &error))
       return {.error = std::move(error)};
   }
 
@@ -120,7 +123,7 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     const std::string raw_value = Trim(trimmed.substr(separator + 1));
     const std::string value = Lower(raw_value);
     if (key == "resolution")
-      config.resolution = value;
+      config.resolution = raw_value;
     else if (key == "backend" || key == "graphics_backend") {
       config.graphics_backend = NormalizeGraphicsBackend(raw_value);
       if (config.graphics_backend.empty())
@@ -183,8 +186,11 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     return {.error = "netplay address must be an IPv4 address or hostname"};
 
   for (const ResolutionOption &option : SupportedResolutions()) {
-    if (config.resolution == option.text) {
+    // Accept the label case-insensitively, then store its canonical spelling so
+    // the launcher's combo box and later saves agree.
+    if (Lower(config.resolution) == Lower(option.text)) {
       config.dolphin_scale = option.dolphin_scale;
+      config.resolution = option.text;
       return config;
     }
   }
@@ -202,8 +208,8 @@ ConfigResult LoadConfig(const fs::path &user_directory,
 
   return {.error = "unsupported Dolphin internal resolution '" +
                    config.resolution +
-                   "'; use a listed display resolution or an exact 640x528 "
-                   "multiple up to 12x"};
+                   "'; use Auto (window size), a listed display resolution, "
+                   "or an exact 640x528 multiple up to 12x"};
 }
 
 bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
@@ -249,7 +255,8 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
     return false;
   }
   file << "# ModernGekko frontend settings\n"
-          "# This is Dolphin's internal render target, not the window size.\n"
+          "# 'Auto (window size)' makes Dolphin's internal render target follow\n"
+          "# the window; a listed resolution pins a fixed 640x528 multiple.\n"
           "[Video]\n"
           "resolution="
        << config.resolution << '\n'
