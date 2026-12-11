@@ -769,6 +769,7 @@ struct Runtime::Impl {
   Common::EventHook present_hook;
   bool automation_registered = false;
   std::jthread automation_thread;
+  std::jthread input_sync_thread;
 };
 
 namespace detail {
@@ -1094,6 +1095,28 @@ RuntimeRunResult Runtime::Run() {
                          "Dolphin could not boot sys/main.dol"}};
   }
   m_impl->booted = true;
+  // The emu thread calls Pad::LoadConfig() while booting, which replaces every
+  // pad expression (and clears the empty pads) after Create() seeded the SDL
+  // bindings.  Wait for the boot configuration to be loaded, then apply the
+  // automatic gamepad mappings again.  The state leaves Starting only after
+  // Pad::LoadConfig() has returned.
+  m_impl->input_sync_thread = std::jthread(
+      [this](std::stop_token stop_token) {
+        using Core::State;
+        State state = Core::GetState(Core::System::GetInstance());
+        while (!stop_token.stop_requested() &&
+               (state == State::Starting || state == State::Uninitialized)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          state = Core::GetState(Core::System::GetInstance());
+        }
+        if (stop_token.stop_requested())
+          return;
+        if (state == State::Running || state == State::Paused) {
+          ApplyAutomaticGamepadMappings(m_impl->gamepad_state);
+          std::fprintf(stderr,
+                       "[input] controller mappings restored after boot\n");
+        }
+      });
   m_impl->present_hook =
       GetVideoEvents().after_present_event.Register([this](const PresentInfo &info) {
         m_impl->automation_state.frame_count.store(info.frame_count,
@@ -1122,6 +1145,9 @@ RuntimeRunResult Runtime::Run() {
   if (title_thread.joinable())
     title_thread.join();
   m_impl->platform->SaveWindowGeometry();
+  m_impl->input_sync_thread.request_stop();
+  if (m_impl->input_sync_thread.joinable())
+    m_impl->input_sync_thread.join();
   StopAutomation();
   Core::Stop(Core::System::GetInstance());
   Core::Shutdown(Core::System::GetInstance());
