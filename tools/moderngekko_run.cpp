@@ -89,7 +89,7 @@ DefaultGameRoot(const std::filesystem::path &user_directory,
   return executable_directory / "Game";
 #else
   (void)executable_directory;
-  return user_directory / "game";
+  return user_directory / "Game";
 #endif
 }
 
