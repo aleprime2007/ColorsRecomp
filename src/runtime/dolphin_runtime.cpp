@@ -177,8 +177,8 @@ std::span<const GamepadBinding> GamepadBindings() {
   // are A/B/X/Y. SDL's positional names keep this correct across devices.
   static constexpr std::array<GamepadBinding, 23> bindings{{
       {PadGroup::Buttons, GCPad::A_BUTTON, "Button S"},
-      {PadGroup::Buttons, GCPad::B_BUTTON, "Button W"},
-      {PadGroup::Buttons, GCPad::X_BUTTON, "Button E"},
+      {PadGroup::Buttons, GCPad::B_BUTTON, "Button E"},
+      {PadGroup::Buttons, GCPad::X_BUTTON, "Button W"},
       {PadGroup::Buttons, GCPad::Y_BUTTON, "Button N"},
       {PadGroup::Buttons, GCPad::Z_BUTTON, "Shoulder R"},
       {PadGroup::Buttons, GCPad::START_BUTTON, "Start"},
@@ -279,16 +279,6 @@ void ApplyGamepadBindings(GCPad *pad, const std::string &device, bool add) {
   }
 }
 
-bool IsVirtualGamepadName(std::string_view name) {
-  // Steam Input exposes a "Steam Virtual Gamepad" alongside the real device;
-  // binding both makes one physical pad fight itself for a port.
-  std::string lower(name);
-  std::ranges::transform(lower, lower.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return lower.find("virtual") != std::string::npos;
-}
-
 std::vector<std::string> ConnectedSdlGamepads() {
   std::vector<std::string> devices;
   for (const auto &device : g_controller_interface.GetAllDevices()) {
@@ -296,8 +286,6 @@ std::vector<std::string> ConnectedSdlGamepads() {
       continue;
     ciface::Core::DeviceQualifier qualifier;
     qualifier.FromDevice(device.get());
-    if (IsVirtualGamepadName(qualifier.name))
-      continue;
     devices.push_back(qualifier.ToString());
   }
   return devices;
@@ -879,6 +867,18 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
     impl->ui_initialized = true;
   }
   Config::SetBase(Config::MAIN_FULLSCREEN, impl->config.fullscreen);
+  Config::SetBase(Config::GFX_VSYNC, impl->config.vsync);
+  Config::SetBase(Config::GFX_CROP_TO_ASPECT_RATIO, true);
+  if (impl->config.graphics.widescreen_hack) {
+    Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::Stretch);
+    Config::SetBase(Config::GFX_WIDESCREEN_HACK, true);
+  }
+
+  // Game stats
+  Config::SetBase(Config::GFX_SHOW_FPS, true);
+  Config::SetBase(Config::GFX_SHOW_VPS, true);
+  Config::SetBase(Config::GFX_SHOW_SPEED, true);
+  Config::SetBase(Config::GFX_SHOW_INTERNAL_RESOLUTION, true);
 
 #if defined(HAVE_X11) && !defined(HAVE_WAYLAND)
   // The vendored fork no longer ships the Wayland platform; run through

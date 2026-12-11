@@ -24,7 +24,7 @@ if [ -z "$MODULE" ]; then
     MODULE=$(ls "$BUILD"/modules/g*_recomp.so 2>/dev/null | head -n 1 || true)
 fi
 USERDIR=${MODERNGEKKO_USER:-"$BUILD/moderngekko-user"}
-GAME=${MODERNGEKKO_GAME:-"$ROOT/game"}
+GAME=${MODERNGEKKO_GAME:-"$ROOT"}
 VIDEO=${MODERNGEKKO_VIDEO:-Vulkan}
 
 if [ ! -x "$EXE" ]; then

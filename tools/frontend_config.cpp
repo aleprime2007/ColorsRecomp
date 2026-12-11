@@ -145,6 +145,12 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     } else if (key == "fullscreen") {
       if (!ParseBoolean(value, &config.fullscreen))
         return {.error = "fullscreen must be true or false"};
+    } else if (key == "vsync") {
+      if (!ParseBoolean(value, &config.vsync))
+        return {.error = "vsync must be true or false"};
+    } else if (key == "widescreen_hack") {
+      if (!ParseBoolean(value, &config.widescreen_hack))
+        return {.error = "widescreen_hack must be true or false"};
     } else if (key == "nickname")
       config.netplay_nickname = raw_value;
     else if (key == "address")
@@ -256,17 +262,17 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
       *error = "can't write " + (user_directory / "config.ini").string();
     return false;
   }
-  file << "# ModernGekko frontend settings\n"
+  file << "# Sonic Colors Recompiled settings\n"
           "# 'Auto (window size)' renders at exactly the window's draw area;\n"
           "# 'Auto (integral)' rounds up to an integer 640x528 multiple, and a\n"
           "# listed resolution pins a fixed multiple.\n"
           "[Video]\n"
-          "resolution="
-       << config.resolution << '\n'
+          "resolution=" << config.resolution << '\n'
        << "backend=" << graphics_backend << '\n'
        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
-       << "show_fps_in_title=" << (config.show_fps_in_title ? "true" : "false")
-       << '\n'
+       << "vsync=" << (config.vsync ? "true" : "false") << '\n'
+       << "widescreen_hack=" << (config.widescreen_hack ? "true" : "false") << '\n'
+       << "show_fps_in_title=" << (config.show_fps_in_title ? "true" : "false") << '\n'
        << "[Input]\n";
   for (std::size_t i = 0; i < config.controllers.size() && i < 4; ++i) {
     if (config.controllers[i].find_first_of("\r\n") != std::string::npos) {

@@ -133,7 +133,7 @@ int RunMain(int argc, char **argv) {
   if (!std::getenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD"))
     _putenv_s("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
 #else
-  setenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1", 0);
+  setenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "0", 0);
 #endif
   moderngekko::RuntimeConfig config;
   config.user_directory = DefaultUserDirectory();
@@ -245,6 +245,7 @@ int RunMain(int argc, char **argv) {
     Usage();
     return 2;
   }
+  printf("game root: %s\nuser directory: %s\n", config.game_root.c_str(), config.user_directory.c_str());
 
   auto frontend_config =
       moderngekko::frontend::LoadConfig(config.user_directory, true);
@@ -256,6 +257,8 @@ int RunMain(int argc, char **argv) {
   if (config.graphics.backend.empty())
     config.graphics.backend = frontend_config.graphics_backend;
   config.fullscreen = frontend_config.fullscreen;
+  config.vsync = frontend_config.vsync;
+  config.graphics.widescreen_hack = frontend_config.widescreen_hack;
   config.show_fps_in_title = frontend_config.show_fps_in_title;
   if (use_default_mods) {
     config.mod_directories.push_back(executable_directory / "Mods");

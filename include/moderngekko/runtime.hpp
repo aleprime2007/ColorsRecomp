@@ -32,6 +32,7 @@ struct GraphicsSettings
 {
   std::string backend;
   std::optional<int> internal_resolution_scale;
+  bool widescreen_hack = false;
 };
 
 struct AudioSettings
@@ -69,6 +70,7 @@ struct RuntimeConfig
   WindowSystem window_system = WindowSystem::Default;
   bool headless = false;
   bool fullscreen = false;
+  bool vsync = true;
   bool allow_interpreter = false;
   bool show_fps_in_title = true;
   std::optional<std::string> window_title;
