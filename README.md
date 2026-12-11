@@ -74,7 +74,7 @@ Environment overrides for the runner script:
 | --- | --- | --- |
 | `MODERNGEKKO_VIDEO` | `Vulkan` | Graphics backend (`OGL`, `Null`, ...) |
 | `MODERNGEKKO_GAME` | `./game` | Extracted game root |
-| `MODERNGEKKO_USER` | `build/moderngekko-user` | ModernGekko user directory |
+| `MODERNGEKKO_USER` | `build/ColorsRecomp-user` | ColorsRecomp user directory |
 | `MODERNGEKKO_MODULE` | auto | Explicit `g*_recomp.so` path |
 | `MODERNGEKKO_EXTRA` | empty | Extra runner arguments |
 

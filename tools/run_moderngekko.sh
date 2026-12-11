@@ -7,7 +7,7 @@
 # Environment:
 #   MODERNGEKKO_VIDEO   graphics backend (default: Vulkan; try OGL/Null)
 #   MODERNGEKKO_GAME    game root passed to --game (default: <repo>/game)
-#   MODERNGEKKO_USER    ModernGekko user directory (default: <build>/moderngekko-user)
+#   MODERNGEKKO_USER    ColorsRecomp user directory (default: <build>/ColorsRecomp-user)
 #   MODERNGEKKO_MODULE  explicit module path (default: module beside the runner)
 #   MODERNGEKKO_EXTRA   extra runner arguments (word-split) appended
 set -eu
@@ -23,8 +23,8 @@ fi
 if [ -z "$MODULE" ]; then
     MODULE=$(ls "$BUILD"/modules/g*_recomp.so 2>/dev/null | head -n 1 || true)
 fi
-USERDIR=${MODERNGEKKO_USER:-"$BUILD/moderngekko-user"}
-GAME=${MODERNGEKKO_GAME:-"$ROOT"}
+USERDIR=${MODERNGEKKO_USER:-"$BUILD/ColorsRecomp-user"}
+GAME=${MODERNGEKKO_GAME:-"$ROOT/game"}
 VIDEO=${MODERNGEKKO_VIDEO:-Vulkan}
 
 if [ ! -x "$EXE" ]; then

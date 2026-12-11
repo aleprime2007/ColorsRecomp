@@ -72,7 +72,7 @@ std::optional<std::string> HashDirectorySha256(const std::filesystem::path& root
 GameInspectResult InspectGame(const std::filesystem::path& input_root)
 {
   std::error_code ec;
-  const auto root = std::filesystem::weakly_canonical(input_root / "game", ec);
+  const auto root = std::filesystem::weakly_canonical(input_root, ec);
   if (ec || !std::filesystem::is_directory(root))
     return {{}, "game root is not a readable directory"};
   const auto dol_path = root / "sys" / "main.dol";

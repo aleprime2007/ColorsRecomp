@@ -42,7 +42,7 @@ namespace
 #endif
 
 #ifndef MODERNGEKKO_USER_DIRECTORY_NAME
-#define MODERNGEKKO_USER_DIRECTORY_NAME "moderngekko"
+#define MODERNGEKKO_USER_DIRECTORY_NAME "ColorsRecomp"
 #endif
 
 #ifndef MODERNGEKKO_LOG_FILENAME
@@ -235,6 +235,14 @@ fs::path ReadDefaultGame(const fs::path& user_directory, const fs::path& release
   if (!value.empty() && value.back() == '\r')
     value.pop_back();
   fs::path game(value);
+  if (game.empty())
+  {
+#ifdef MODERNGEKKO_PORTABLE_DEFAULT_GAME
+    return release_directory / "Game";
+#else
+    return user_directory / "game";
+#endif
+  }
   if (game.is_relative())
     game = release_directory / game;
   return game;

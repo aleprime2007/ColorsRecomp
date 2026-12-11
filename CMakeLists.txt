@@ -181,6 +181,7 @@ if(NOT COLORS_RUNTIME_ONLY)
         -DMODERNGEKKO_FRONTEND_NAME=ColorsRecomp
         -DMODERNGEKKO_DEFAULT_WINDOW_TITLE=ColorsRecomp
         -DMODERNGEKKO_RUNNER_OUTPUT_NAME=ColorsRecomp
+        -DMODERNGEKKO_USER_DIRECTORY_NAME=ColorsRecomp
         -DMODERNGEKKO_REQUIRED_DISC_ID=${COLORS_GAME_ID}
         -DCMAKE_INSTALL_PREFIX=${COLORS_RUNTIME_BUILD_DIR}/install)
     if(CMAKE_C_COMPILER)
@@ -394,7 +395,7 @@ set(MODERNGEKKO_LAUNCHER_OUTPUT_NAME "ModernGekko" CACHE STRING
     "Launcher executable filename without a platform suffix")
 set(MODERNGEKKO_RUNNER_OUTPUT_NAME "ColorsRecomp" CACHE STRING
     "Runner executable filename without a platform suffix")
-set(MODERNGEKKO_USER_DIRECTORY_NAME "moderngekko" CACHE STRING
+set(MODERNGEKKO_USER_DIRECTORY_NAME "ColorsRecomp" CACHE STRING
     "Frontend user directory name")
 set(MODERNGEKKO_REQUIRED_DISC_ID "" CACHE STRING
     "Required six-character disc ID for branded builds")

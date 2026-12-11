@@ -35,7 +35,7 @@ namespace {
 #endif
 
 #ifndef MODERNGEKKO_USER_DIRECTORY_NAME
-#define MODERNGEKKO_USER_DIRECTORY_NAME "moderngekko"
+#define MODERNGEKKO_USER_DIRECTORY_NAME "ColorsRecomp"
 #endif
 
 volatile std::sig_atomic_t s_stop_requested = 0;
@@ -54,8 +54,8 @@ void Usage() {
                "[--netplay-port <port>]\n"
                "       [--nickname <name>] [--buffer <auto|1-20>] "
                "[--controller <device>]...\n"
-               "       With no --game, boots the path in "
-               "<user-dir>/default-game.txt.\n";
+               "       With no --game, boots <user-dir>/game, or the path in "
+               "<user-dir>/default-game.txt when present.\n";
 }
 
 std::filesystem::path
@@ -73,10 +73,24 @@ ReadDefaultGame(const std::filesystem::path &user_directory,
   std::getline(file, path);
   if (!path.empty() && path.back() == '\r')
     path.pop_back();
+  if (path.empty())
+    return {};
   std::filesystem::path result(path);
   if (result.is_relative())
     result = executable_directory / result;
   return result;
+}
+
+std::filesystem::path
+DefaultGameRoot(const std::filesystem::path &user_directory,
+                const std::filesystem::path &executable_directory) {
+#ifdef MODERNGEKKO_PORTABLE_DEFAULT_GAME
+  (void)user_directory;
+  return executable_directory / "Game";
+#else
+  (void)executable_directory;
+  return user_directory / "game";
+#endif
 }
 
 std::filesystem::path DefaultUserDirectory() {
@@ -236,14 +250,12 @@ int RunMain(int argc, char **argv) {
       return 2;
     }
   }
-  if (config.game_root.empty())
+  if (config.game_root.empty()) {
     config.game_root =
         ReadDefaultGame(config.user_directory, executable_directory);
-  if (config.game_root.empty()) {
-    std::cerr << "no game configured; use --game once or create "
-              << (config.user_directory / "default-game.txt") << '\n';
-    Usage();
-    return 2;
+    if (config.game_root.empty())
+      config.game_root =
+          DefaultGameRoot(config.user_directory, executable_directory);
   }
   printf("game root: %s\nuser directory: %s\n", config.game_root.c_str(), config.user_directory.c_str());
 
