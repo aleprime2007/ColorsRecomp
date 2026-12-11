@@ -15,6 +15,8 @@
 #include "Core/HW/GCPad.h"
 #include "Core/HW/GCPadEmu.h"
 #include "Core/HW/Memmap.h"
+#include "Core/HW/SI/SI.h"
+#include "Core/HW/SI/SI_Device.h"
 #include "Core/HW/Wiimote.h"
 #include "Core/Host.h"
 #include "Core/NetPlay/NetPlayClient.h"
@@ -359,6 +361,17 @@ void DisableVirtualWiimotes() {
     Config::SetBase(Config::GetInfoForWiimoteSource(i), WiimoteSource::None);
   std::fprintf(stderr,
                "[input] virtual Wii Remote disabled; using the GameCube pad\n");
+}
+
+void EnableGameCubePadPorts() {
+  // Dolphin only plugs a GameCube pad into SI channel 0 by default; channels
+  // 1-3 are left empty.  The game cannot see a pad on ports 2-4 until the
+  // matching SI device exists, even when the GCPad config is fully bound.
+  for (int i = 0; i < 4; ++i)
+    Config::SetBase(Config::GetInfoForSIDevice(i),
+                    SerialInterface::SIDEVICE_GC_CONTROLLER);
+  std::fprintf(stderr,
+               "[input] GameCube pad ports 1-4 enabled on the serial interface\n");
 }
 } // namespace
 
@@ -919,8 +932,10 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
 
   const WindowSystemInfo wsi = impl->platform->GetWindowSystemInfo();
   // The recompiled title runs on the emulated GameCube pad; keep the per-title
-  // virtual Wii Remote out of the input path before Dolphin creates it.
+  // virtual Wii Remote out of the input path before Dolphin creates it, and
+  // expose all four SI ports so pads 2-4 reach the game.
   DisableVirtualWiimotes();
+  EnableGameCubePadPorts();
   UICommon::InitControllers(wsi);
   impl->controllers_initialized = true;
   // Append SDL bindings to the pad's keyboard defaults (never replacing them),

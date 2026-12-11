@@ -238,10 +238,16 @@ fs::path ReadDefaultGame(const fs::path& user_directory, const fs::path& release
   if (game.empty())
   {
 #ifdef MODERNGEKKO_PORTABLE_DEFAULT_GAME
-    return release_directory / "Game";
+    const fs::path root = release_directory / "Game";
 #else
-    return user_directory / "game";
+    (void)release_directory;
+    const fs::path root = user_directory / "Game";
 #endif
+    // Older layouts used a lowercase "game" directory.
+    std::error_code ec;
+    if (!fs::is_directory(root, ec))
+      return root.parent_path() / "game";
+    return root;
   }
   if (game.is_relative())
     game = release_directory / game;

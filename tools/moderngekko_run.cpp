@@ -54,7 +54,7 @@ void Usage() {
                "[--netplay-port <port>]\n"
                "       [--nickname <name>] [--buffer <auto|1-20>] "
                "[--controller <device>]...\n"
-               "       With no --game, boots <user-dir>/game, or the path in "
+               "       With no --game, boots <user-dir>/Game, or the path in "
                "<user-dir>/default-game.txt when present.\n";
 }
 
@@ -85,12 +85,18 @@ std::filesystem::path
 DefaultGameRoot(const std::filesystem::path &user_directory,
                 const std::filesystem::path &executable_directory) {
 #ifdef MODERNGEKKO_PORTABLE_DEFAULT_GAME
+  const std::filesystem::path root = executable_directory / "Game";
   (void)user_directory;
-  return executable_directory / "Game";
 #else
+  const std::filesystem::path root = user_directory / "Game";
   (void)executable_directory;
-  return user_directory / "Game";
 #endif
+  // Older layouts used a lowercase "game" directory. Prefer the current
+  // "Game" name, but keep booting an existing lowercase installation.
+  std::error_code ec;
+  if (!std::filesystem::is_directory(root, ec))
+    return root.parent_path() / "game";
+  return root;
 }
 
 std::filesystem::path DefaultUserDirectory() {
