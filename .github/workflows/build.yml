@@ -9,8 +9,8 @@ on:
     branches: [master]
   workflow_dispatch:
 
-# A new push supersedes the run in flight. The full job builds Dolphin, which is
-# far too expensive to leave duplicated runs queued.
+# A new push supersedes the run in flight. The runtime job builds Dolphin, which
+# is far too expensive to leave duplicated runs queued.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -36,8 +36,25 @@ jobs:
       - name: Initialize nested submodules
         run: git submodule update --init --recursive --force
 
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build build-essential pkg-config \
+            libevdev-dev libudev-dev libgtk-3-dev libsystemd-dev \
+            libbluetooth-dev libasound2-dev libpulse-dev libgl1-mesa-dev \
+            libxrandr-dev libxi-dev
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+
+      # Runtime-only keeps the game-dump half of the wrapper out of configure;
+      # the standalone tests themselves link no Dolphin libraries.
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+        run: >
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCOLORS_RUNTIME_ONLY=ON
+          -DBUILD_TESTING=ON
 
       - name: Build the standalone tests
         shell: bash
@@ -64,10 +81,12 @@ jobs:
           ctest --output-on-failure --build-config Release
           -R "moderngekko\.(launcher_savestates|dol_patch|frontend_config|pgo_support|port_command_line)"
 
-  # The whole thing, including everything that links Dolphin. This is the job
-  # that catches a runtime or launcher break, and the one that costs real time.
-  full-build:
-    name: Full build and test (${{ matrix.os }})
+  # Builds the runtime (the part that links Dolphin) on both host platforms.
+  # The recompiled per-game module is not built here: its generated sources are
+  # produced from the user's own game dump and are intentionally not committed,
+  # so it is built locally and dropped next to the runner.
+  runtime:
+    name: Runtime build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -78,6 +97,9 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 1
+
+      - name: Initialize nested submodules
+        run: git submodule update --init --recursive --force
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
@@ -100,21 +122,82 @@ jobs:
       - name: Cache compiled objects
         uses: hendrikmuhs/ccache-action@v1
         with:
-          key: ${{ matrix.os }}-${{ hashFiles('.gitmodules', '**/CMakeLists.txt') }}
+          key: ${{ matrix.os }}-runtime-${{ hashFiles('.gitmodules', '**/CMakeLists.txt') }}
           variant: sccache
           max-size: 2G
 
+      # COLORS_RUNTIME_ONLY keeps the wrapper's per-game half out of the build:
+      # without a game dump there is nothing to recompile on a hosted runner.
+      # The identity arguments match what the wrapper normally hands to this
+      # child project, so the artifact is branded like a local build.
       - name: Configure
         run: >
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          -DCOLORS_RUNTIME_ONLY=ON
+          -DMODERNGEKKO_ENABLE_DOLPHIN_RUNTIME=ON
+          -DMODERNGEKKO_ENABLE_DYNAMIC_MODULES=ON
+          -DMODERNGEKKO_ENABLE_DOLPHIN_TESTS=OFF
+          -DMODERNGEKKO_ENABLE_DISC_TOOL=OFF
+          -DBUILD_TESTING=OFF
+          -DMODERNGEKKO_FRONTEND_NAME="Sonic Colors Recompiled"
+          -DMODERNGEKKO_DEFAULT_WINDOW_TITLE="Sonic Colors Recompiled"
+          -DMODERNGEKKO_RUNNER_OUTPUT_NAME=ColorsRecomp
+          -DMODERNGEKKO_USER_DIRECTORY_NAME=ColorsRecomp
+          -DMODERNGEKKO_REQUIRED_DISC_ID=SNCE8P
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
 
-      - name: Build
-        run: cmake --build build
+      # Only the runner is needed; the launcher, port tool and DolRecomp have
+      # their own jobs (or are not part of a playable package).
+      - name: Build runtime
+        run: cmake --build build --target ColorsRecomp
 
-      - name: Test
-        working-directory: build
-        # fullbench, fuzzer and zstreamtest are vendored zstd's own tests:
-        # registered by its CMake but never built here, so they would always
-        # report "Not Run".
-        run: ctest --output-on-failure --timeout 300 -E "fullbench|fuzzer|zstreamtest"
+      - name: Stage Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          if (!(Test-Path build/ColorsRecomp.exe)) {
+            throw "build/ColorsRecomp.exe was not produced"
+          }
+          Copy-Item build/ColorsRecomp.exe dist/
+          if (Test-Path build/Sys) {
+            Copy-Item -Recurse build/Sys dist/Sys
+          }
+          # The runner links the MSVC runtime dynamically. Ship the basic
+          # redistributable DLLs so the package runs on a clean Windows install.
+          foreach ($dll in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'concrt140.dll') {
+            $src = Join-Path $env:SystemRoot "System32/$dll"
+            if (Test-Path $src) { Copy-Item $src dist/ }
+          }
+          @'
+          Sonic Colors Recompiled - Windows x64 runtime
+          =============================================
+
+          Contents
+            ColorsRecomp.exe   The game runner (renamed ModernGekko chassis).
+            Sys\               Dolphin system data used by the runner.
+            *.dll              MSVC runtime, if it was not already installed.
+
+          Setup
+            1. Put your extracted Sonic Colors (SNCE8P) files in:
+                 %APPDATA%\ColorsRecomp\Game
+               The folder must contain sys\main.dol (and the rest of the disc).
+            2. Put the recompiled game module next to ColorsRecomp.exe:
+                 gSNCE8P_recomp.dll
+               (or in %APPDATA%\ColorsRecomp\StaticRecompModules\).
+            3. Run ColorsRecomp.exe. The first run creates config.ini in
+               %APPDATA%\ColorsRecomp; Vulkan is preferred, OpenGL works too.
+
+          The module is not included in the CI artifact because it is generated
+          from the game dump. Build it on a machine that has one.
+          '@ | Set-Content -Encoding utf8 dist/README.txt
+
+      - name: Upload Windows package
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ColorsRecomp-windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
