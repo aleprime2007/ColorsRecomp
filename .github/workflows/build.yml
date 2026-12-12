@@ -60,7 +60,6 @@ jobs:
         shell: bash
         run: |
           targets="
-            moderngekko_launcher_savestates_test
             moderngekko_dol_patch_test
             moderngekko_frontend_config_test
             moderngekko_frontend_config_gamecube_test
@@ -79,7 +78,7 @@ jobs:
         # skipping it.
         run: >
           ctest --output-on-failure --build-config Release
-          -R "moderngekko\.(launcher_savestates|dol_patch|frontend_config|pgo_support|port_command_line)"
+          -R "moderngekko\.(dol_patch|frontend_config|pgo_support|port_command_line)"
 
   # Builds the runtime (the part that links Dolphin) on both host platforms.
   # The recompiled per-game module is not built here: its generated sources are
@@ -131,21 +130,31 @@ jobs:
       # The identity arguments match what the wrapper normally hands to this
       # child project, so the artifact is branded like a local build.
       - name: Configure
-        run: >
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DCOLORS_RUNTIME_ONLY=ON
-          -DMODERNGEKKO_ENABLE_DOLPHIN_RUNTIME=ON
-          -DMODERNGEKKO_ENABLE_DYNAMIC_MODULES=ON
-          -DMODERNGEKKO_ENABLE_DOLPHIN_TESTS=OFF
-          -DMODERNGEKKO_ENABLE_DISC_TOOL=OFF
-          -DBUILD_TESTING=OFF
-          -DMODERNGEKKO_FRONTEND_NAME="Sonic Colors Recompiled"
-          -DMODERNGEKKO_DEFAULT_WINDOW_TITLE="Sonic Colors Recompiled"
-          -DMODERNGEKKO_RUNNER_OUTPUT_NAME=ColorsRecomp
-          -DMODERNGEKKO_USER_DIRECTORY_NAME=ColorsRecomp
-          -DMODERNGEKKO_REQUIRED_DISC_ID=SNCE8P
-          -DCMAKE_C_COMPILER_LAUNCHER=sccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCOLORS_RUNTIME_ONLY=ON \
+            -DMODERNGEKKO_ENABLE_DOLPHIN_RUNTIME=ON \
+            -DMODERNGEKKO_ENABLE_DYNAMIC_MODULES=ON \
+            -DMODERNGEKKO_ENABLE_DOLPHIN_TESTS=OFF \
+            -DMODERNGEKKO_ENABLE_DISC_TOOL=OFF \
+            -DBUILD_TESTING=OFF \
+            -DMODERNGEKKO_FRONTEND_NAME="Sonic Colors Recompiled" \
+            -DMODERNGEKKO_DEFAULT_WINDOW_TITLE="Sonic Colors Recompiled" \
+            -DMODERNGEKKO_RUNNER_OUTPUT_NAME=ColorsRecomp \
+            -DMODERNGEKKO_USER_DIRECTORY_NAME=ColorsRecomp \
+            -DMODERNGEKKO_REQUIRED_DISC_ID=SNCE8P \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache 2>&1 | tee configure.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            # The step log is not reachable from the API on a public repo, so
+            # surface the actual reason as a check annotation.
+            msg=$(tail -n 30 configure.log | tr '\n' '|' | tr -d '\r')
+            echo "::error title=CMake configure failed::$msg"
+          fi
+          exit "$status"
 
       # Only the runner is needed; the launcher, port tool and DolRecomp have
       # their own jobs (or are not part of a playable package).

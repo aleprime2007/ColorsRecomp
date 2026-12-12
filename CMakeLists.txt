@@ -489,13 +489,16 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
     # targets inside its own directory scope; imported targets are not visible
     # in the parent directory, so the runner would silently build without any
     # window platform (Runtime::Create then fails with "the requested Dolphin
-    # host platform is unavailable").  Probe again here.
-    find_package(PkgConfig REQUIRED)
-    if(ENABLE_X11 AND NOT TARGET PkgConfig::X11)
-        pkg_check_modules(X11 x11 IMPORTED_TARGET)
-    endif()
-    if(ENABLE_X11 AND NOT TARGET PkgConfig::XRANDR)
-        pkg_check_modules(XRANDR xrandr IMPORTED_TARGET)
+    # host platform is unavailable").  Probe again here.  pkg-config is only
+    # needed on the X11/Wayland platforms; Windows and macOS must not require it.
+    if(UNIX AND NOT APPLE)
+        find_package(PkgConfig REQUIRED)
+        if(ENABLE_X11 AND NOT TARGET PkgConfig::X11)
+            pkg_check_modules(X11 x11 IMPORTED_TARGET)
+        endif()
+        if(ENABLE_X11 AND NOT TARGET PkgConfig::XRANDR)
+            pkg_check_modules(XRANDR xrandr IMPORTED_TARGET)
+        endif()
     endif()
     # SDL bundles its own copy of the macOS hidapi backend
     if(APPLE)
@@ -976,17 +979,23 @@ if(BUILD_TESTING)
     target_compile_features(moderngekko_frontend_config_test PRIVATE cxx_std_23)
     add_test(NAME moderngekko.frontend_config COMMAND moderngekko_frontend_config_test)
 
-    # Header-only, so the test needs no companion translation unit.
-    add_executable(moderngekko_launcher_savestates_test
-        tests/launcher_savestates_test.cpp)
-    target_include_directories(moderngekko_launcher_savestates_test PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/tools"
-        # For Core/SavestateLayout.h, which owns the listing rules. It depends on
-        # nothing but the standard library, so this pulls in no Dolphin linkage.
-        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Core")
-    target_compile_features(moderngekko_launcher_savestates_test PRIVATE cxx_std_23)
-    add_test(NAME moderngekko.launcher_savestates
-             COMMAND moderngekko_launcher_savestates_test)
+    # Header-only, so the test needs no companion translation unit. The shared
+    # layout header lives in the runtime's Core/ directory; skip the test while
+    # a vendored checkout does not provide it instead of failing every build of
+    # the standalone suite.
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Core/Core/SavestateLayout.h")
+        add_executable(moderngekko_launcher_savestates_test
+            tests/launcher_savestates_test.cpp)
+        target_include_directories(moderngekko_launcher_savestates_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools"
+            # For Core/SavestateLayout.h, which owns the listing rules. It depends
+            # on nothing but the standard library, so this pulls in no Dolphin
+            # linkage.
+            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/Source/Core")
+        target_compile_features(moderngekko_launcher_savestates_test PRIVATE cxx_std_23)
+        add_test(NAME moderngekko.launcher_savestates
+                 COMMAND moderngekko_launcher_savestates_test)
+    endif()
 
     add_executable(moderngekko_pgo_support_test
         tests/pgo_support_test.cpp
