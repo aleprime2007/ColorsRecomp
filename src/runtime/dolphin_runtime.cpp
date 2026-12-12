@@ -882,7 +882,6 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   }
   Config::SetBase(Config::MAIN_FULLSCREEN, impl->config.fullscreen);
   Config::SetBase(Config::GFX_VSYNC, impl->config.vsync);
-  Config::SetBase(Config::GFX_CROP_TO_ASPECT_RATIO, true);
   if (impl->config.graphics.widescreen_hack) {
     Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::Stretch);
     Config::SetBase(Config::GFX_WIDESCREEN_HACK, true);
@@ -972,6 +971,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
     Config::SetBase(Config::MAIN_GFX_BACKEND, impl->config.graphics.backend);
   else if (impl->config.headless)
     Config::SetBase(Config::MAIN_GFX_BACKEND, std::string("Null"));
+  Config::SetBase(Config::GFX_CROP_TO_ASPECT_RATIO, true);
   if (impl->config.graphics.internal_resolution_scale) {
     const int efb_scale = *impl->config.graphics.internal_resolution_scale;
     Config::SetBase(Config::GFX_EFB_SCALE, efb_scale);

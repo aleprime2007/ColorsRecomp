@@ -24,7 +24,6 @@ struct GameMetadata
   std::uint32_t entry_point = 0;
   std::string dol_sha256;
   std::string rel_sha256;
-  std::string assets_sha256;
 };
 
 struct GameInspectResult

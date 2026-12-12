@@ -91,11 +91,6 @@ DefaultGameRoot(const std::filesystem::path &user_directory,
   const std::filesystem::path root = user_directory / "Game";
   (void)executable_directory;
 #endif
-  // Older layouts used a lowercase "game" directory. Prefer the current
-  // "Game" name, but keep booting an existing lowercase installation.
-  std::error_code ec;
-  if (!std::filesystem::is_directory(root, ec))
-    return root.parent_path() / "game";
   return root;
 }
 
@@ -111,8 +106,8 @@ std::filesystem::path DefaultUserDirectory() {
            MODERNGEKKO_USER_DIRECTORY_NAME;
 #endif
 #if defined(_WIN32)
-  if (const char *local_app_data = std::getenv("LOCALAPPDATA"))
-    return std::filesystem::path(local_app_data) /
+  if (const char *app_data = std::getenv("APPDATA"))
+    return std::filesystem::path(app_data) /
            MODERNGEKKO_USER_DIRECTORY_NAME;
 #endif
   if (const char *xdg = std::getenv("XDG_DATA_HOME"))
@@ -151,7 +146,7 @@ std::filesystem::path ExecutableDirectory(const char *argv0) {
 int RunMain(int argc, char **argv) {
 #if defined(_WIN32)
   if (!std::getenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD"))
-    _putenv_s("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "1");
+    _putenv_s("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "0");
 #else
   setenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD", "0", 0);
 #endif
@@ -333,13 +328,6 @@ int RunMain(int argc, char **argv) {
     return 2;
   }
 #endif
-#ifdef MODERNGEKKO_REQUIRED_ASSETS_SHA256
-  if (inspected.metadata->assets_sha256 !=
-      MODERNGEKKO_REQUIRED_ASSETS_SHA256) {
-    std::cerr << "unsupported game assets: this release requires its pinned game build\n";
-    return 2;
-  }
-#endif
 
   // Compatibility discovery belongs to the runner, never the runtime library.
   if (module_path.empty()) {
@@ -361,8 +349,14 @@ int RunMain(int argc, char **argv) {
     config.module =
         moderngekko::ModuleSource::DynamicPath(std::move(module_path));
 
-#if defined(__linux__) || defined(_WIN32)
   if (!config.headless && config.graphics.backend.empty())
+#if defined(_WIN32)
+    config.graphics.backend = "D3D11"
+#elif defined(__APPLE__) && defined(__arm64__)
+    config.graphics.backend = "Metal";
+#elif defined(__APPLE__) && defined(__x86_64__)
+    config.graphics.backend = "OGL";
+#else
     config.graphics.backend = "Vulkan";
 #endif
 

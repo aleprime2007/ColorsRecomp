@@ -126,7 +126,6 @@ std::string CompatibilityFingerprint(const RuntimeConfig &config,
   }
   return "moderngekko-netplay-8|" + Common::GetScmRevGitStr() + "|" +
          game.disc_id + "|" + game.dol_sha256 + "|" + game.rel_sha256 + "|" +
-         game.assets_sha256 + "|" +
          std::to_string(MODERNGEKKO_MODULE_ABI_VERSION) + "|" +
          std::to_string(MODERNGEKKO_CPU_ABI_VERSION) + "|" +
          std::to_string(sizeof(CPUState)) + "|" + module + "|" +

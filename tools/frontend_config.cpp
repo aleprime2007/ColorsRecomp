@@ -80,10 +80,10 @@ const std::vector<ResolutionOption> &SupportedResolutions() {
   // game's native resolution that covers it. The remaining entries pin a fixed
   // 640x528 multiple.
   static const std::vector<ResolutionOption> resolutions = {
-      {"Auto (window size)", -1},
-      {"Auto (integral)", 0},
-      {"640x528", 1},   {"1280x720", 2},  {"1920x1080", 3},  {"2560x1440", 4},
-      {"3840x2160", 6}, {"5120x2880", 8}, {"7680x4320", 12},
+      {"Auto", -1},
+      {"AutoInt", 0},
+      {"x1", 1},   {"x2", 2},  {"x3", 3},  {"x4", 4},
+      {"x6", 6}, {"x8", 8}, {"x12", 12},
   };
   return resolutions;
 }
@@ -92,6 +92,12 @@ const std::vector<GraphicsBackendOption> &SupportedGraphicsBackends() {
   static const std::vector<GraphicsBackendOption> backends = {
       {"Vulkan", "Vulkan"},
       {"OpenGL", "OGL"},
+#if defined(_WIN32)
+      {"Direct3D11", "D3D11"},
+      {"Direct3D12", "D3D12"},
+#elif defined(__APPLE__) && defined(__arm64__)
+      {"Metal", "Metal"},
+#endif
   };
   return backends;
 }
@@ -101,7 +107,7 @@ ConfigResult LoadConfig(const fs::path &user_directory,
   const fs::path path = user_directory / "config.ini";
   if (!fs::exists(path) && create_if_missing) {
     std::string error;
-    if (!SaveConfig(user_directory, "Auto (window size)", true, {}, &error))
+    if (!SaveConfig(user_directory, "Auto", true, {}, &error))
       return {.error = std::move(error)};
   }
 
@@ -263,9 +269,9 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
     return false;
   }
   file << "# Sonic Colors Recompiled settings\n"
-          "# 'Auto (window size)' renders at exactly the window's draw area;\n"
-          "# 'Auto (integral)' rounds up to an integer 640x528 multiple, and a\n"
-          "# listed resolution pins a fixed multiple.\n"
+          "# 'Auto' renders at exactly the window's draw area;\n"
+          "# 'AutoInt' rounds up to an integer 640x528 multiple, and a\n"
+          "# listed resolution pins a fixed multiple (x1, x2, x3, x4, x6, x8, x12).\n"
           "[Video]\n"
           "resolution=" << config.resolution << '\n'
        << "backend=" << graphics_backend << '\n'

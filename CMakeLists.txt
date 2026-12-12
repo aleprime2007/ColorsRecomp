@@ -179,7 +179,7 @@ if(NOT COLORS_RUNTIME_ONLY)
         # Long-term project identity; keeps the user directory and window title
         # recognisable while the underlying runtime is ModernGekko.
         -DMODERNGEKKO_FRONTEND_NAME=ColorsRecomp
-        -DMODERNGEKKO_DEFAULT_WINDOW_TITLE=ColorsRecomp
+        -DMODERNGEKKO_DEFAULT_WINDOW_TITLE="Sonic Colors Recompiled"
         -DMODERNGEKKO_RUNNER_OUTPUT_NAME=ColorsRecomp
         -DMODERNGEKKO_USER_DIRECTORY_NAME=ColorsRecomp
         -DMODERNGEKKO_REQUIRED_DISC_ID=${COLORS_GAME_ID}
