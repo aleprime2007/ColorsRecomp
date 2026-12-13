@@ -366,7 +366,7 @@ int RunMain(int argc, char **argv) {
 
   if (!config.headless && config.graphics.backend.empty())
 #if defined(_WIN32)
-    config.graphics.backend = "D3D11";
+    config.graphics.backend = "D3D";
 #elif defined(__APPLE__) && defined(__arm64__)
     config.graphics.backend = "Metal";
 #elif defined(__APPLE__) && defined(__x86_64__)

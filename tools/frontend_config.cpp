@@ -40,6 +40,15 @@ std::string NormalizeGraphicsBackend(std::string value) {
     return "Vulkan";
   if (lower == "opengl" || lower == "ogl")
     return "OGL";
+#if defined(_WIN32)
+  if (lower == "direct3d" || lower == "d3d")
+    return "D3D";
+  if (lower == "direct3d12" || lower == "d3d12")
+    return "D3D12";
+#elif defined(__APPLE__) && defined(__arm64__)
+  if (lower == "metal")
+    return "Metal";
+#endif
   return {};
 }
 
@@ -93,7 +102,7 @@ const std::vector<GraphicsBackendOption> &SupportedGraphicsBackends() {
       {"Vulkan", "Vulkan"},
       {"OpenGL", "OGL"},
 #if defined(_WIN32)
-      {"Direct3D11", "D3D11"},
+      {"Direct3D", "D3D"},
       {"Direct3D12", "D3D12"},
 #elif defined(__APPLE__) && defined(__arm64__)
       {"Metal", "Metal"},
@@ -135,7 +144,13 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     else if (key == "backend" || key == "graphics_backend") {
       config.graphics_backend = NormalizeGraphicsBackend(raw_value);
       if (config.graphics_backend.empty())
+#if defined(_WIN32)
+        return {.error = "graphics backend must be Direct3D, Direct3D12, Vulkan or OpenGL"};
+#elif defined(__APPLE__) && defined(__arm64__)
+        return {.error = "graphics backend must be Metal, Vulkan or OpenGL"};
+#else
         return {.error = "graphics backend must be Vulkan or OpenGL"};
+#endif
     }
     else if (key == "controller")
       config.controller = raw_value;

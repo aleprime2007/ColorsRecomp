@@ -21,7 +21,15 @@ struct GraphicsBackendOption {
 struct ConfigResult {
   int dolphin_scale = 0;
   std::string resolution;
+#if defined(_WIN32)
+  std::string graphics_backend = "Direct3D";
+#elif defined(__APPLE__) && defined(__arm64__)
+  std::string graphics_backend = "Metal";
+#elif defined(__APPLE__) && defined(__x86_64__)
+  std::string graphics_backend = "OpenGL";
+#else
   std::string graphics_backend = "Vulkan";
+#endif
   std::string controller;
   std::vector<std::string> controllers;
   bool show_fps_in_title = true;
