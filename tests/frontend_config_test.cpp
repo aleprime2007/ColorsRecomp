@@ -22,7 +22,7 @@ int main() {
 
   std::string error;
   const std::string controller = "SDL/0/Test Controller";
-  if (!moderngekko::frontend::SaveConfig(directory, "1920x1080", false,
+  if (!moderngekko::frontend::SaveConfig(directory, "x3", false,
                                          controller, &error))
     return 1;
 
