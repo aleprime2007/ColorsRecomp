@@ -67,8 +67,29 @@ jobs:
             moderngekko_port_command_line_test
           "
           for target in $targets; do
-            cmake --build build --config Release --target "$target"
+            echo "::group::${target}"
+            cmake --build build --config Release --target "$target" \
+              2>&1 | tee "build/${target}.log"
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              { grep -iE "error|fatal|LNK[0-9]|C[0-9]{4}" "build/${target}.log" | tail -n 80 ||
+                tail -n 80 "build/${target}.log"; } > build-errors.log
+              exit "$status"
+            fi
           done
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-failure-log-${{ matrix.os }}
+          path: |
+            build-errors.log
+            build/ctest.log
+            build/test-errors.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Test
         shell: bash
@@ -86,6 +107,7 @@ jobs:
           if [ "$status" -ne 0 ]; then
             msg=$(tail -n 40 ctest.log | tr '\n' '|' | tr -d '\r')
             echo "::error title=Standalone tests failed::$msg"
+            tail -n 120 ctest.log > test-errors.log
           fi
           exit "$status"
 
@@ -176,8 +198,20 @@ jobs:
           if [ "$status" -ne 0 ]; then
             msg=$(grep -iE "error|fatal" build.log | tail -n 25 | tr '\n' '|' | tr -d '\r')
             echo "::error title=Runtime build failed::$msg"
+            { grep -iE "error|fatal|LNK[0-9]|C[0-9]{4}|undefined reference|ninja: build stopped" build.log | tail -n 80 || tail -n 80 build.log; } > build-errors.log
           fi
           exit "$status"
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-failure-log-${{ matrix.os }}
+          path: |
+            build-errors.log
+            configure.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Stage Windows package
         if: runner.os == 'Windows'
