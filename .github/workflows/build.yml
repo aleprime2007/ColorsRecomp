@@ -79,18 +79,6 @@ jobs:
             fi
           done
 
-      - name: Upload failure logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: standalone-failure-log-${{ matrix.os }}
-          path: |
-            build-errors.log
-            build/ctest.log
-            build/test-errors.log
-          if-no-files-found: ignore
-          retention-days: 7
-
       - name: Test
         shell: bash
         working-directory: build
@@ -110,6 +98,18 @@ jobs:
             tail -n 120 ctest.log > test-errors.log
           fi
           exit "$status"
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-failure-log-${{ matrix.os }}
+          path: |
+            build-errors.log
+            build/ctest.log
+            build/test-errors.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   # Builds the runtime (the part that links Dolphin) on both host platforms.
   # The recompiled per-game module is not built here: its generated sources are
