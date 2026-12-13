@@ -21,6 +21,7 @@
 #include "Core/Host.h"
 #include "Core/NetPlay/NetPlayClient.h"
 #include "Core/PowerPC/JitInterface.h"
+#include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/State.h"
 #include "Core/System.h"
@@ -107,6 +108,36 @@ u32 DefaultIdlePcForGame(const std::string &game_id) {
   if (game_id == "SNCE8P")
     return 0x803EBF50u;
   return 0;
+}
+
+// Sonic Colors caps its frame loop at 30 Hz.  The published Action Replay code
+// that lifts the cap is two byte writes:
+//   008F2D97 00000001
+//   0090DB0B 00000001
+// The first address lies in the loaded game image; the second is past the
+// image's BSS, inside runtime heap state.  That is why the code has to be
+// applied again on every VI field instead of once at boot.
+constexpr u32 COLORS_60FPS_WRITES[] = {0x808F2D97u, 0x8090DB0Bu};
+
+bool EnvBoolean(const char *name, bool fallback) {
+  const char *raw = std::getenv(name);
+  if (!raw || !*raw)
+    return fallback;
+  std::string value(raw);
+  std::ranges::transform(value, value.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  if (value == "0" || value == "false" || value == "no" || value == "off")
+    return false;
+  if (value == "1" || value == "true" || value == "yes" || value == "on")
+    return true;
+  return fallback;
+}
+
+// The config.ini value is the normal way to toggle the patch; COLORS_60FPS
+// overrides it for scripts (the runner maps --60fps/--no-60fps onto it).
+bool Colors60FpsEnabled(bool configured) {
+  return EnvBoolean("COLORS_60FPS", configured);
 }
 
 u32 ResolveIdlePc(const std::string &game_id) {
@@ -780,6 +811,7 @@ struct Runtime::Impl {
   std::atomic<bool> running{false};
   RuntimeAutomationState automation_state;
   Common::EventHook present_hook;
+  Common::EventHook cheat_hook;
   bool automation_registered = false;
   std::jthread automation_thread;
   std::jthread input_sync_thread;
@@ -1039,6 +1071,8 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
 
 Runtime::~Runtime() {
   RequestStop();
+  // Drop the per-field cheat write before the CPU thread/core goes away.
+  m_impl->cheat_hook = {};
   StopAutomation();
   if (m_impl->booted) {
     Core::Stop(Core::System::GetInstance());
@@ -1114,6 +1148,23 @@ RuntimeRunResult Runtime::Run() {
                          "Dolphin could not boot sys/main.dol"}};
   }
   m_impl->booted = true;
+  if (m_impl->metadata.disc_id == "SNCE8P" &&
+      Colors60FpsEnabled(m_impl->config.enable_60fps)) {
+    Core::System *system = &Core::System::GetInstance();
+    // vi_end_field_event runs on the CPU thread at the end of every VI field,
+    // which is where Dolphin's own Action Replay engine applies codes.  Like
+    // ApplyMemoryPatch(), skip the store when the byte already holds 1.
+    m_impl->cheat_hook = GetVideoEvents().vi_end_field_event.Register([system] {
+      Core::CPUThreadGuard guard(*system);
+      for (const u32 address : COLORS_60FPS_WRITES) {
+        if (!PowerPC::MMU::HostIsRAMAddress(guard, address))
+          continue;
+        if (PowerPC::MMU::HostRead<u8>(guard, address) != 1)
+          PowerPC::MMU::HostWrite<u8>(guard, 1, address);
+      }
+    });
+    std::fprintf(stderr, "[cheat] 60 fps Action Replay code enabled (SNCE8P)\n");
+  }
   // The emu thread calls Pad::LoadConfig() while booting, which replaces every
   // pad expression (and clears the empty pads) after Create() seeded the SDL
   // bindings.  Wait for the boot configuration to be loaded, then apply the
@@ -1160,6 +1211,7 @@ RuntimeRunResult Runtime::Run() {
     });
   }
   m_impl->platform->MainLoop();
+  m_impl->cheat_hook = {};
   title_thread.request_stop();
   if (title_thread.joinable())
     title_thread.join();

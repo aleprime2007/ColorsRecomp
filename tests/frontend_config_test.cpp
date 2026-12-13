@@ -29,7 +29,7 @@ int main() {
   const auto loaded = moderngekko::frontend::LoadConfig(directory, false);
   if (!loaded || loaded.dolphin_scale != 3 || loaded.show_fps_in_title ||
       loaded.controller != controller ||
-      loaded.graphics_backend != "Vulkan") {
+      loaded.graphics_backend != "Vulkan" || !loaded.enable_60fps) {
     return 2;
   }
 
@@ -42,6 +42,7 @@ int main() {
   netplay_config.netplay_address = "192.168.1.50";
   netplay_config.netplay_port = 34567;
   netplay_config.netplay_buffer = "auto";
+  netplay_config.enable_60fps = false;
   if (!moderngekko::frontend::SaveConfig(directory, netplay_config, &error))
     return 6;
   const auto netplay_loaded =
@@ -53,7 +54,7 @@ int main() {
       netplay_loaded.netplay_port != 34567 ||
       netplay_loaded.netplay_buffer != "auto" ||
       netplay_loaded.graphics_backend != "OGL" ||
-      !netplay_loaded.fullscreen) {
+      !netplay_loaded.fullscreen || netplay_loaded.enable_60fps) {
     return 7;
   }
 

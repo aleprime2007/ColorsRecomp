@@ -28,6 +28,7 @@ struct ConfigResult {
   bool fullscreen = false;
   bool vsync = true;
   bool widescreen_hack = false;
+  bool enable_60fps = true;
   std::string netplay_nickname = "Player";
   std::string netplay_address = "127.0.0.1";
   std::uint16_t netplay_port = 2626;

@@ -95,3 +95,26 @@ Batching is disabled automatically for REL modules, dispatch tracing
 (`STATICRECOMP_TRACE_FILE`), dispatch sampling
 (`STATICRECOMP_DISPATCH_SAMPLES`) and lockstep verification
 (`STATICRECOMP_LOCKSTEP`), which all assume one block per dispatch.
+
+## 60 FPS patch
+
+Sonic Colors caps its frame loop at 30 FPS. This build applies the
+[Dolphin wiki](https://wiki.dolphin-emu.org/index.php?title=Sonic_Colors)
+Action Replay code that lifts the cap:
+
+```
+008F2D97 00000001
+0090DB0B 00000001
+```
+
+The two byte writes are applied at the end of every VI field, which is where
+Dolphin's Action Replay engine runs them. The patch is enabled by default for
+`SNCE8P`. Toggle it with any of:
+
+- `60fps=false` under `[Video]` in `<user directory>/config.ini` (written on
+  first run; on Windows the user directory is `%APPDATA%\ColorsRecomp`),
+- `--no-60fps` (or `--60fps`) on the command line,
+- `COLORS_60FPS=0` (or `COLORS_60FPS=1`) in the environment.
+
+The code is known to cause a few minor physics issues in specific level
+sections (see the wiki page); disable it for those sections if needed.

@@ -73,6 +73,8 @@ struct RuntimeConfig
   bool vsync = true;
   bool allow_interpreter = false;
   bool show_fps_in_title = true;
+  // Apply the Sonic Colors 60 FPS Action Replay patch on every VI field.
+  bool enable_60fps = true;
   std::optional<std::string> window_title;
   // Boot straight into a savestate instead of from the title screen.
   std::optional<std::filesystem::path> load_state_path;

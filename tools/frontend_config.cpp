@@ -157,6 +157,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     } else if (key == "widescreen_hack") {
       if (!ParseBoolean(value, &config.widescreen_hack))
         return {.error = "widescreen_hack must be true or false"};
+    } else if (key == "60fps" || key == "enable_60fps") {
+      if (!ParseBoolean(value, &config.enable_60fps))
+        return {.error = "60fps must be true or false"};
     } else if (key == "nickname")
       config.netplay_nickname = raw_value;
     else if (key == "address")
@@ -278,6 +281,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
        << "vsync=" << (config.vsync ? "true" : "false") << '\n'
        << "widescreen_hack=" << (config.widescreen_hack ? "true" : "false") << '\n'
+       << "60fps=" << (config.enable_60fps ? "true" : "false") << '\n'
        << "show_fps_in_title=" << (config.show_fps_in_title ? "true" : "false") << '\n'
        << "[Input]\n";
   for (std::size_t i = 0; i < config.controllers.size() && i < 4; ++i) {

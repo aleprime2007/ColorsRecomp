@@ -50,6 +50,7 @@ void Usage() {
                "       [--mods <directory>] [--no-mods]\n"
                "       [--wayland] [-X11] [--headless] [--allow-interpreter]\n"
                "       [--cache-affinity | --no-cache-affinity]\n"
+               "       [--60fps | --no-60fps]\n"
                "       [--netplay-host | --netplay-join <host>] "
                "[--netplay-port <port>]\n"
                "       [--nickname <name>] [--buffer <auto|1-20>] "
@@ -141,6 +142,14 @@ std::filesystem::path ExecutableDirectory(const char *argv0) {
       std::filesystem::weakly_canonical(argv0, ec);
   return ec ? std::filesystem::current_path() : executable.parent_path();
 }
+
+void SetEnvironment(const char *name, const char *value) {
+#if defined(_WIN32)
+  _putenv_s(name, value);
+#else
+  setenv(name, value, 1);
+#endif
+}
 } // namespace
 
 int RunMain(int argc, char **argv) {
@@ -219,6 +228,10 @@ int RunMain(int argc, char **argv) {
       // Accepted here so the parse does not reject it, and on every platform so
       // a shared script can pass it without knowing the host.
       ;
+    else if (arg == "--60fps")
+      SetEnvironment("COLORS_60FPS", "1");
+    else if (arg == "--no-60fps")
+      SetEnvironment("COLORS_60FPS", "0");
     else if (arg == "--netplay-host")
       netplay_role = moderngekko::frontend::NetplayRole::Host;
     else if (arg == "--netplay-join") {
@@ -274,6 +287,7 @@ int RunMain(int argc, char **argv) {
   config.vsync = frontend_config.vsync;
   config.graphics.widescreen_hack = frontend_config.widescreen_hack;
   config.show_fps_in_title = frontend_config.show_fps_in_title;
+  config.enable_60fps = frontend_config.enable_60fps;
   if (use_default_mods) {
     config.mod_directories.push_back(executable_directory / "Mods");
     config.mod_directories.push_back(config.user_directory / "Mods");
