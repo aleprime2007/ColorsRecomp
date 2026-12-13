@@ -258,7 +258,8 @@ int RunMain(int argc, char **argv) {
       config.game_root =
           DefaultGameRoot(config.user_directory, executable_directory);
   }
-  printf("game root: %s\nuser directory: %s\n", config.game_root.c_str(), config.user_directory.c_str());
+  std::cout << "game root: " << config.game_root.string() << "\nuser directory: "
+            << config.user_directory.string() << '\n';
 
   auto frontend_config =
       moderngekko::frontend::LoadConfig(config.user_directory, true);
@@ -351,7 +352,7 @@ int RunMain(int argc, char **argv) {
 
   if (!config.headless && config.graphics.backend.empty())
 #if defined(_WIN32)
-    config.graphics.backend = "D3D11"
+    config.graphics.backend = "D3D11";
 #elif defined(__APPLE__) && defined(__arm64__)
     config.graphics.backend = "Metal";
 #elif defined(__APPLE__) && defined(__x86_64__)
