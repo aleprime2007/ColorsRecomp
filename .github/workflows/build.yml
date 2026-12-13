@@ -66,6 +66,7 @@ jobs:
             moderngekko_pgo_support_test
             moderngekko_port_command_line_test
           "
+          set +e
           for target in $targets; do
             echo "::group::${target}"
             cmake --build build --config Release --target "$target" \
@@ -87,7 +88,7 @@ jobs:
         # build, and ctest counts an unbuilt test as a failure rather than
         # skipping it.
         run: |
-          set -o pipefail
+          set +e
           ctest --output-on-failure --build-config Release \
             -R "moderngekko\.(dol_patch|frontend_config|pgo_support|port_command_line)" \
             2>&1 | tee ctest.log
@@ -163,7 +164,7 @@ jobs:
       - name: Configure
         shell: bash
         run: |
-          set -o pipefail
+          set +e
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCOLORS_RUNTIME_ONLY=ON \
             -DMODERNGEKKO_ENABLE_DOLPHIN_RUNTIME=ON \
@@ -192,9 +193,13 @@ jobs:
       - name: Build runtime
         shell: bash
         run: |
-          set -o pipefail
+          # -e is on by default in the runner's bash; a failing build would exit
+          # before the diagnostic block ever ran, so switch it off and drive the
+          # exit code by hand.
+          set +e
           cmake --build build --target ColorsRecomp 2>&1 | tee build.log
           status=${PIPESTATUS[0]}
+          tail -n 400 build.log > build-tail.log
           if [ "$status" -ne 0 ]; then
             msg=$(grep -iE "error|fatal" build.log | tail -n 25 | tr '\n' '|' | tr -d '\r')
             echo "::error title=Runtime build failed::$msg"
@@ -209,6 +214,7 @@ jobs:
           name: runtime-failure-log-${{ matrix.os }}
           path: |
             build-errors.log
+            build-tail.log
             configure.log
           if-no-files-found: ignore
           retention-days: 7
