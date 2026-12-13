@@ -1,13 +1,11 @@
 ![Sonic Colors Recompiled Logo](resources/logo.png)
 
 ---
----
 
 Sonic Colors Recompiled is a project that aims to port the original **Sonic Colors** from the Nintendo Wii to PC. It runs the game on **ModernGekko**, a Dolphin-derived runtime for static recompilations.
 
 
 ## Main Features
----
 
 - **Support for 4K**
 - **60 FPS**
@@ -15,7 +13,6 @@ Sonic Colors Recompiled is a project that aims to port the original **Sonic Colo
 
 
 ## Building
----
 
 **NOTE 1:** To correctly build the project you need to get your original copy of Sonic Colors (SNCE8P) and extract its content into the `game` directory.
 
