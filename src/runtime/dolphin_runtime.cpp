@@ -1016,7 +1016,11 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   if (impl->config.module.kind == ModuleSource::Kind::DynamicPath)
   {
     const std::string module_path = impl->config.module.path.string();
+#ifdef _WIN32
+    _putenv_s("STATICRECOMP_MODULE", module_path.c_str());
+#else
     setenv("STATICRECOMP_MODULE", module_path.c_str(), 1);
+#endif
   }
   else if (impl->config.module.kind == ModuleSource::Kind::AttachedDescriptor)
   {
