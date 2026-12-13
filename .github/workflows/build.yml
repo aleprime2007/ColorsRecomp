@@ -71,14 +71,23 @@ jobs:
           done
 
       - name: Test
+        shell: bash
         working-directory: build
         # Named explicitly rather than filtered by prefix. `moderngekko.*` also
         # matches tests that link Dolphin, which this job deliberately does not
         # build, and ctest counts an unbuilt test as a failure rather than
         # skipping it.
-        run: >
-          ctest --output-on-failure --build-config Release
-          -R "moderngekko\.(dol_patch|frontend_config|pgo_support|port_command_line)"
+        run: |
+          set -o pipefail
+          ctest --output-on-failure --build-config Release \
+            -R "moderngekko\.(dol_patch|frontend_config|pgo_support|port_command_line)" \
+            2>&1 | tee ctest.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            msg=$(tail -n 40 ctest.log | tr '\n' '|' | tr -d '\r')
+            echo "::error title=Standalone tests failed::$msg"
+          fi
+          exit "$status"
 
   # Builds the runtime (the part that links Dolphin) on both host platforms.
   # The recompiled per-game module is not built here: its generated sources are
@@ -159,7 +168,16 @@ jobs:
       # Only the runner is needed; the launcher, port tool and DolRecomp have
       # their own jobs (or are not part of a playable package).
       - name: Build runtime
-        run: cmake --build build --target ColorsRecomp
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake --build build --target ColorsRecomp 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            msg=$(grep -iE "error|fatal" build.log | tail -n 25 | tr '\n' '|' | tr -d '\r')
+            echo "::error title=Runtime build failed::$msg"
+          fi
+          exit "$status"
 
       - name: Stage Windows package
         if: runner.os == 'Windows'
