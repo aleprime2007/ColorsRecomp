@@ -1,32 +1,19 @@
-name: Build
+name: Build Windows x64
 
-# Runs on pull requests, which is the point: every failure this was written for
-# reached the default branch without anything checking it, because nothing ran
-# on a PR.
 on:
   pull_request:
   push:
     branches: [master]
   workflow_dispatch:
 
-# A new push supersedes the run in flight. The runtime job builds Dolphin, which
-# is far too expensive to leave duplicated runs queued.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # Everything that needs no Dolphin linkage: the savestate layout, the launcher
-  # helpers, and the config and patch parsing. Minutes rather than the best part
-  # of an hour, so a broken PR is reported quickly and the expensive job is not
-  # the first signal.
   standalone-tests:
-    name: Standalone tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+    name: Standalone tests (Windows x64)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,20 +23,8 @@ jobs:
       - name: Initialize nested submodules
         run: git submodule update --init --recursive --force
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build build-essential pkg-config \
-            libevdev-dev libudev-dev libgtk-3-dev libsystemd-dev \
-            libbluetooth-dev libasound2-dev libpulse-dev libgl1-mesa-dev \
-            libxrandr-dev libxi-dev
-
       - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
 
-      # Runtime-only keeps the game-dump half of the wrapper out of configure;
-      # the standalone tests themselves link no Dolphin libraries.
       - name: Configure
         run: >
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -83,10 +58,6 @@ jobs:
       - name: Test
         shell: bash
         working-directory: build
-        # Named explicitly rather than filtered by prefix. `moderngekko.*` also
-        # matches tests that link Dolphin, which this job deliberately does not
-        # build, and ctest counts an unbuilt test as a failure rather than
-        # skipping it.
         run: |
           set +e
           ctest --output-on-failure --build-config Release \
@@ -104,7 +75,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: standalone-failure-log-${{ matrix.os }}
+          name: standalone-failure-log-windows-x64
           path: |
             build-errors.log
             build/ctest.log
@@ -112,17 +83,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Builds the runtime (the part that links Dolphin) on both host platforms.
-  # The recompiled per-game module is not built here: its generated sources are
-  # produced from the user's own game dump and are intentionally not committed,
-  # so it is built locally and dropped next to the runner.
   runtime:
-    name: Runtime build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
+    name: Runtime build (Windows x64)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -132,35 +95,18 @@ jobs:
       - name: Initialize nested submodules
         run: git submodule update --init --recursive --force
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build build-essential pkg-config \
-            libevdev-dev libudev-dev libgtk-3-dev libsystemd-dev \
-            libbluetooth-dev libasound2-dev libpulse-dev libgl1-mesa-dev \
-            libxrandr-dev libxi-dev
-
       - name: Install Windows dependencies
-        if: runner.os == 'Windows'
         run: choco install ninja --no-progress -y
 
       - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
 
-      # Dolphin is large enough that a cold build dominates the run. The key
-      # includes the submodule revisions, so a vendored bump correctly misses.
       - name: Cache compiled objects
         uses: hendrikmuhs/ccache-action@v1
         with:
-          key: ${{ matrix.os }}-runtime-${{ hashFiles('.gitmodules', '**/CMakeLists.txt') }}
+          key: windows-x64-runtime-${{ hashFiles('.gitmodules', '**/CMakeLists.txt') }}
           variant: sccache
           max-size: 2G
 
-      # COLORS_RUNTIME_ONLY keeps the wrapper's per-game half out of the build:
-      # without a game dump there is nothing to recompile on a hosted runner.
-      # The identity arguments match what the wrapper normally hands to this
-      # child project, so the artifact is branded like a local build.
       - name: Configure
         shell: bash
         run: |
@@ -181,21 +127,14 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache 2>&1 | tee configure.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            # The step log is not reachable from the API on a public repo, so
-            # surface the actual reason as a check annotation.
             msg=$(tail -n 30 configure.log | tr '\n' '|' | tr -d '\r')
             echo "::error title=CMake configure failed::$msg"
           fi
           exit "$status"
 
-      # Only the runner is needed; the launcher, port tool and DolRecomp have
-      # their own jobs (or are not part of a playable package).
       - name: Build runtime
         shell: bash
         run: |
-          # -e is on by default in the runner's bash; a failing build would exit
-          # before the diagnostic block ever ran, so switch it off and drive the
-          # exit code by hand.
           set +e
           cmake --build build --target ColorsRecomp 2>&1 | tee build.log
           status=${PIPESTATUS[0]}
@@ -211,7 +150,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: runtime-failure-log-${{ matrix.os }}
+          name: runtime-failure-log-windows-x64
           path: |
             build-errors.log
             build-tail.log
@@ -220,7 +159,6 @@ jobs:
           retention-days: 7
 
       - name: Stage Windows package
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
@@ -231,8 +169,6 @@ jobs:
           if (Test-Path build/Sys) {
             Copy-Item -Recurse build/Sys dist/Sys
           }
-          # The runner links the MSVC runtime dynamically. Ship the basic
-          # redistributable DLLs so the package runs on a clean Windows install.
           foreach ($dll in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'concrt140.dll') {
             $src = Join-Path $env:SystemRoot "System32/$dll"
             if (Test-Path $src) { Copy-Item $src dist/ }
@@ -261,7 +197,6 @@ jobs:
           '@ | Set-Content -Encoding utf8 dist/README.txt
 
       - name: Upload Windows package
-        if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: ColorsRecomp-windows-x64

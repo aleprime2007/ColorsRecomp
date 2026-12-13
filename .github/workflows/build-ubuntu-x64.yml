@@ -1,0 +1,210 @@
+name: Build Ubuntu x64
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  standalone-tests:
+    name: Standalone tests (Ubuntu x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Initialize nested submodules
+        run: git submodule update --init --recursive --force
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build build-essential pkg-config \
+            libevdev-dev libudev-dev libgtk-3-dev libsystemd-dev \
+            libbluetooth-dev libasound2-dev libpulse-dev libgl1-mesa-dev \
+            libxrandr-dev libxi-dev
+
+      - name: Configure
+        run: >
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCOLORS_RUNTIME_ONLY=ON
+          -DBUILD_TESTING=ON
+
+      - name: Build the standalone tests
+        shell: bash
+        run: |
+          targets="
+            moderngekko_dol_patch_test
+            moderngekko_frontend_config_test
+            moderngekko_frontend_config_gamecube_test
+            moderngekko_pgo_support_test
+            moderngekko_port_command_line_test
+          "
+          set +e
+          for target in $targets; do
+            echo "::group::${target}"
+            cmake --build build --config Release --target "$target" \
+              2>&1 | tee "build/${target}.log"
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              { grep -iE "error|fatal|LNK[0-9]|C[0-9]{4}" "build/${target}.log" | tail -n 80 ||
+                tail -n 80 "build/${target}.log"; } > build-errors.log
+              exit "$status"
+            fi
+          done
+
+      - name: Test
+        shell: bash
+        working-directory: build
+        run: |
+          set +e
+          ctest --output-on-failure --build-config Release \
+            -R "moderngekko\.(dol_patch|frontend_config|pgo_support|port_command_line)" \
+            2>&1 | tee ctest.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            msg=$(tail -n 40 ctest.log | tr '\n' '|' | tr -d '\r')
+            echo "::error title=Standalone tests failed::$msg"
+            tail -n 120 ctest.log > test-errors.log
+          fi
+          exit "$status"
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-failure-log-ubuntu-x64
+          path: |
+            build-errors.log
+            build/ctest.log
+            build/test-errors.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  runtime:
+    name: Runtime build (Ubuntu x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Initialize nested submodules
+        run: git submodule update --init --recursive --force
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build build-essential pkg-config \
+            libevdev-dev libudev-dev libgtk-3-dev libsystemd-dev \
+            libbluetooth-dev libasound2-dev libpulse-dev libgl1-mesa-dev \
+            libxrandr-dev libxi-dev
+
+      - name: Cache compiled objects
+        uses: hendrikmuhs/ccache-action@v1
+        with:
+          key: ubuntu-x64-runtime-${{ hashFiles('.gitmodules', '**/CMakeLists.txt') }}
+          variant: sccache
+          max-size: 2G
+
+      - name: Configure
+        shell: bash
+        run: |
+          set +e
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCOLORS_RUNTIME_ONLY=ON \
+            -DMODERNGEKKO_ENABLE_DOLPHIN_RUNTIME=ON \
+            -DMODERNGEKKO_ENABLE_DYNAMIC_MODULES=ON \
+            -DMODERNGEKKO_ENABLE_DOLPHIN_TESTS=OFF \
+            -DMODERNGEKKO_ENABLE_DISC_TOOL=OFF \
+            -DBUILD_TESTING=OFF \
+            -DMODERNGEKKO_FRONTEND_NAME="Sonic Colors Recompiled" \
+            -DMODERNGEKKO_DEFAULT_WINDOW_TITLE="Sonic Colors Recompiled" \
+            -DMODERNGEKKO_RUNNER_OUTPUT_NAME=ColorsRecomp \
+            -DMODERNGEKKO_USER_DIRECTORY_NAME=ColorsRecomp \
+            -DMODERNGEKKO_REQUIRED_DISC_ID=SNCE8P \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache 2>&1 | tee configure.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            msg=$(tail -n 30 configure.log | tr '\n' '|' | tr -d '\r')
+            echo "::error title=CMake configure failed::$msg"
+          fi
+          exit "$status"
+
+      - name: Build runtime
+        shell: bash
+        run: |
+          set +e
+          cmake --build build --target ColorsRecomp 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          tail -n 400 build.log > build-tail.log
+          if [ "$status" -ne 0 ]; then
+            msg=$(grep -iE "error|fatal" build.log | tail -n 25 | tr '\n' '|' | tr -d '\r')
+            echo "::error title=Runtime build failed::$msg"
+            { grep -iE "error|fatal|LNK[0-9]|C[0-9]{4}|undefined reference|ninja: build stopped" build.log | tail -n 80 || tail -n 80 build.log; } > build-errors.log
+          fi
+          exit "$status"
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-failure-log-ubuntu-x64
+          path: |
+            build-errors.log
+            build-tail.log
+            configure.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Stage Linux package
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ ! -f build/ColorsRecomp ]; then
+            echo "build/ColorsRecomp was not produced" >&2
+            exit 1
+          fi
+          cp build/ColorsRecomp dist/
+          if [ -d build/Sys ]; then
+            cp -r build/Sys dist/Sys
+          fi
+          cat << 'EOF' > dist/README.txt
+          Sonic Colors Recompiled - Linux x64 runtime
+          ===========================================
+
+          Contents
+            ColorsRecomp       The game runner (renamed ModernGekko chassis).
+            Sys/               Dolphin system data used by the runner.
+
+          Setup
+            1. Put your extracted Sonic Colors (SNCE8P) files in:
+                 ~/.local/share/ColorsRecomp/Game
+               The folder must contain sys/main.dol (and the rest of the disc).
+            2. Put the recompiled game module next to ColorsRecomp:
+                 libgSNCE8P_recomp.so
+               (or in ~/.local/share/ColorsRecomp/StaticRecompModules/).
+            3. Run ./ColorsRecomp. The first run creates config.ini in
+               ~/.local/share/ColorsRecomp; Vulkan is preferred, OpenGL works too.
+
+          The module is not included in the CI artifact because it is generated
+          from the game dump. Build it on a machine that has one.
+          EOF
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ColorsRecomp-ubuntu-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30

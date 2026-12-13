@@ -52,6 +52,24 @@ std::string NormalizeGraphicsBackend(std::string value) {
   return {};
 }
 
+std::string UnnormalizeGraphicsBackend(std::string value) {
+  const std::string lower = Lower(Trim(std::move(value)));
+  if (lower == "vulkan")
+    return "Vulkan";
+  if (lower == "opengl" || lower == "ogl")
+    return "OpenGL";
+#if defined(_WIN32)
+  if (lower == "direct3d" || lower == "d3d")
+    return "Direct3D";
+  if (lower == "direct3d12" || lower == "d3d12")
+    return "Direct3D12";
+#elif defined(__APPLE__) && defined(__arm64__)
+  if (lower == "metal")
+    return "Metal";
+#endif
+  return {};
+}
+
 bool ParseBoolean(const std::string &value, bool *result) {
   if (value == "true" || value == "1" || value == "yes" || value == "on") {
     *result = true;
@@ -247,7 +265,7 @@ ConfigResult LoadConfig(const fs::path &user_directory,
 bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
                 std::string *error) {
   const std::string graphics_backend =
-      NormalizeGraphicsBackend(config.graphics_backend);
+      UnnormalizeGraphicsBackend(config.graphics_backend);
   if (config.resolution.empty() || graphics_backend.empty() ||
       config.netplay_nickname.empty() ||
       config.netplay_nickname.size() > 30 ||
