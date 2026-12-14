@@ -1004,17 +1004,16 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   else if (impl->config.headless)
     Config::SetBase(Config::MAIN_GFX_BACKEND, std::string("Null"));
   Config::SetBase(Config::GFX_CROP_TO_ASPECT_RATIO, true);
-  if (impl->config.graphics.internal_resolution_scale) {
-    const int efb_scale = *impl->config.graphics.internal_resolution_scale;
-    Config::SetBase(Config::GFX_EFB_SCALE, efb_scale);
-    if (efb_scale == EFB_SCALE_EXACT_WINDOW) {
-      std::fprintf(stderr,
-                   "[video] internal resolution: exact window size\n");
-    } else if (efb_scale == EFB_SCALE_AUTO_INTEGRAL) {
-      std::fprintf(stderr,
-                   "[video] internal resolution: auto (integral)\n");
-    }
-  }
+  // Render the EFB at the window's draw-rectangle size, then apply the user's
+  // fractional scale on top of it. This keeps the picture filling the window
+  // while allowing e.g. 1080p at 80% to render internally at 1536x864.
+  const float internal_resolution_scale =
+      std::clamp(impl->config.graphics.internal_resolution_scale.value_or(1.0f),
+                 0.5f, 2.0f);
+  Config::SetBase(Config::GFX_EFB_SCALE, EFB_SCALE_EXACT_WINDOW);
+  Config::SetBase(Config::GFX_EFB_SCALE_MULTIPLIER, internal_resolution_scale);
+  std::fprintf(stderr, "[video] internal resolution: %.0f%% of window size\n",
+               internal_resolution_scale * 100.0f);
   Config::SetBase(Config::GFX_SHADER_CACHE, true);
   Config::SetBase(Config::GFX_SHADER_COMPILATION_MODE,
                   ShaderCompilationMode::AsynchronousUberShaders);

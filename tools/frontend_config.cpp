@@ -2,8 +2,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <string_view>
 
 namespace fs = std::filesystem;
@@ -82,6 +87,33 @@ bool ParseBoolean(const std::string &value, bool *result) {
   return false;
 }
 
+// Accepts both fractions ("0.8") and percentages ("80%") so hand-edited
+// configs stay convenient.
+bool ParseResolutionScale(std::string value, float *result) {
+  value = Trim(std::move(value));
+  bool percent = false;
+  if (!value.empty() && value.back() == '%') {
+    percent = true;
+    value.pop_back();
+  }
+  if (value.empty())
+    return false;
+  errno = 0;
+  char *end = nullptr;
+  const float parsed = std::strtof(value.c_str(), &end);
+  if (errno == ERANGE || end != value.c_str() + value.size() ||
+      !std::isfinite(parsed))
+    return false;
+  *result = percent ? parsed / 100.0f : parsed;
+  return true;
+}
+
+std::string FormatResolutionScale(float scale) {
+  std::ostringstream output;
+  output << std::setprecision(4) << std::defaultfloat << scale;
+  return output.str();
+}
+
 fs::path ControllerConfigPath(const fs::path &user_directory) {
 #ifdef MODERNGEKKO_GAMECUBE_CONTROLLERS
   return user_directory / "Config" / "GCPadNew.ini";
@@ -99,21 +131,6 @@ std::string_view ControllerSectionPrefix() {
 }
 
 } // namespace
-
-const std::vector<ResolutionOption> &SupportedResolutions() {
-  // -1 renders the EFB at exactly the window's draw-rectangle size.
-  // 0 is Dolphin's "Auto (integral)" mode: the internal render target follows
-  // the window/backbuffer size, picking the smallest integer multiple of the
-  // game's native resolution that covers it. The remaining entries pin a fixed
-  // 640x528 multiple.
-  static const std::vector<ResolutionOption> resolutions = {
-      {"Auto", -1},
-      {"AutoInt", 0},
-      {"x1", 1},   {"x2", 2},  {"x3", 3},  {"x4", 4},
-      {"x6", 6}, {"x8", 8}, {"x12", 12},
-  };
-  return resolutions;
-}
 
 const std::vector<GraphicsBackendOption> &SupportedGraphicsBackends() {
   static const std::vector<GraphicsBackendOption> backends = {
@@ -134,7 +151,7 @@ ConfigResult LoadConfig(const fs::path &user_directory,
   const fs::path path = user_directory / "config.ini";
   if (!fs::exists(path) && create_if_missing) {
     std::string error;
-    if (!SaveConfig(user_directory, "Auto", true, {}, &error))
+    if (!SaveConfig(user_directory, 1, true, {}, &error))
       return {.error = std::move(error)};
   }
 
@@ -157,9 +174,10 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     const std::string key = Lower(Trim(trimmed.substr(0, separator)));
     const std::string raw_value = Trim(trimmed.substr(separator + 1));
     const std::string value = Lower(raw_value);
-    if (key == "resolution")
-      config.resolution = raw_value;
-    else if (key == "backend" || key == "graphics_backend") {
+    if (key == "resolution_scale") {
+      if (!ParseResolutionScale(raw_value, &config.resolution_scale))
+        return {.error = "resolution_scale must be a number between 0.5 and 2.0"};
+    } else if (key == "backend" || key == "graphics_backend") {
       config.graphics_backend = NormalizeGraphicsBackend(raw_value);
       if (config.graphics_backend.empty())
 #if defined(_WIN32)
@@ -220,8 +238,6 @@ ConfigResult LoadConfig(const fs::path &user_directory,
       config.netplay_buffer = value;
     }
   }
-  if (config.resolution.empty())
-    return {.error = "config.ini is missing resolution=<width>x<height>"};
 
   std::erase(config.controllers, std::string{});
   if (config.controllers.empty() && !config.controller.empty())
@@ -235,38 +251,26 @@ ConfigResult LoadConfig(const fs::path &user_directory,
   if (!ValidNetplayAddress(config.netplay_address))
     return {.error = "netplay address must be an IPv4 address or hostname"};
 
-  for (const ResolutionOption &option : SupportedResolutions()) {
-    // Accept the label case-insensitively, then store its canonical spelling so
-    // the launcher's combo box and later saves agree.
-    if (Lower(config.resolution) == Lower(option.text)) {
-      config.dolphin_scale = option.dolphin_scale;
-      config.resolution = option.text;
-      return config;
-    }
+  if (!std::isfinite(config.resolution_scale) || config.resolution_scale < 0.5f ||
+      config.resolution_scale > 2.0f) {
+    return {.error =
+                "resolution_scale must be between 0.5 (50%) and 2.0 (200%)"};
   }
 
-  // Dolphin also accepts exact raw EFB multiples even when they do not have a
-  // common display label.
-  for (int scale = 1; scale <= 12; ++scale) {
-    const std::string raw =
-        std::to_string(640 * scale) + "x" + std::to_string(528 * scale);
-    if (config.resolution == raw) {
-      config.dolphin_scale = scale;
-      return config;
-    }
-  }
-
-  return {.error = "unsupported Dolphin internal resolution '" +
-                   config.resolution +
-                   "'; use Auto (window size), Auto (integral), a listed "
-                   "display resolution, or an exact 640x528 multiple up to 12x"};
+  return config;
 }
 
 bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
                 std::string *error) {
   const std::string graphics_backend =
       UnnormalizeGraphicsBackend(config.graphics_backend);
-  if (config.resolution.empty() || graphics_backend.empty() ||
+  if (!std::isfinite(config.resolution_scale) || config.resolution_scale < 0.5f ||
+      config.resolution_scale > 2.0f) {
+    if (error)
+      *error = "resolution_scale must be between 0.5 (50%) and 2.0 (200%)";
+    return false;
+  }
+  if (graphics_backend.empty() ||
       config.netplay_nickname.empty() ||
       config.netplay_nickname.size() > 30 ||
       config.netplay_nickname.find_first_of("\r\n") != std::string::npos ||
@@ -305,18 +309,15 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
     return false;
   }
   file << "# Sonic Colors Recompiled settings\n"
-          "# 'Auto' renders at exactly the window's draw area;\n"
-          "# 'AutoInt' rounds up to an integer 640x528 multiple, and a\n"
-          "# listed resolution pins a fixed multiple (x1, x2, x3, x4, x6, x8, x12).\n"
-          "[Video]\n"
-          "resolution=" << config.resolution << '\n'
-       << "backend=" << graphics_backend << '\n'
+          "\n[Video]\n"
+          "backend=" << graphics_backend << '\n'
+       << "resolution_scale=" << FormatResolutionScale(config.resolution_scale) << '\n'
        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
        << "vsync=" << (config.vsync ? "true" : "false") << '\n'
        << "widescreen_hack=" << (config.widescreen_hack ? "true" : "false") << '\n'
        << "60fps=" << (config.enable_60fps ? "true" : "false") << '\n'
        << "show_fps_in_title=" << (config.show_fps_in_title ? "true" : "false") << '\n'
-       << "[Input]\n";
+       << "\n[Input]\n";
   for (std::size_t i = 0; i < config.controllers.size() && i < 4; ++i) {
     if (config.controllers[i].find_first_of("\r\n") != std::string::npos) {
       if (error)
@@ -325,7 +326,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
     }
     file << "controller" << i + 1 << '=' << config.controllers[i] << '\n';
   }
-  file << "[Netplay]\n"
+  file << "\n[Netplay]\n"
        << "nickname=" << config.netplay_nickname << '\n'
        << "address=" << config.netplay_address << '\n'
        << "port=" << config.netplay_port << '\n'
@@ -333,13 +334,13 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
   return true;
 }
 
-bool SaveConfig(const fs::path &user_directory, std::string_view resolution,
+bool SaveConfig(const fs::path &user_directory, float resolution_scale,
                 bool show_fps_in_title, std::string_view controller,
                 std::string *error) {
   ConfigResult config = LoadConfig(user_directory, false);
   if (!config)
     config = {};
-  config.resolution = resolution;
+  config.resolution_scale = resolution_scale;
   config.show_fps_in_title = show_fps_in_title;
   config.controller = controller;
   config.controllers.clear();

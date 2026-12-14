@@ -1,6 +1,7 @@
 #include "frontend_config.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -22,12 +23,13 @@ int main() {
 
   std::string error;
   const std::string controller = "SDL/0/Test Controller";
-  if (!moderngekko::frontend::SaveConfig(directory, "x3", false,
+  if (!moderngekko::frontend::SaveConfig(directory, 0.8f, false,
                                          controller, &error))
     return 1;
 
   const auto loaded = moderngekko::frontend::LoadConfig(directory, false);
-  if (!loaded || loaded.dolphin_scale != 3 || loaded.show_fps_in_title ||
+  if (!loaded || std::abs(loaded.resolution_scale - 0.8f) > 1e-4f ||
+      loaded.show_fps_in_title ||
       loaded.controller != controller ||
       loaded.graphics_backend != "Vulkan" || !loaded.enable_60fps) {
     return 2;
@@ -70,6 +72,40 @@ int main() {
   invalid_netplay.graphics_backend = "Direct3D 9";
   if (moderngekko::frontend::SaveConfig(directory, invalid_netplay, &error))
     return 13;
+  invalid_netplay = netplay_config;
+  invalid_netplay.resolution_scale = 2.5f;
+  if (moderngekko::frontend::SaveConfig(directory, invalid_netplay, &error))
+    return 14;
+  invalid_netplay.resolution_scale = 0.4f;
+  if (moderngekko::frontend::SaveConfig(directory, invalid_netplay, &error))
+    return 15;
+
+  // Hand-edited percentages must work too.
+  {
+    std::ofstream output(directory / "config.ini", std::ios::trunc);
+    output << "[Video]\nresolution_scale=80%\n";
+  }
+  const auto percentage_loaded =
+      moderngekko::frontend::LoadConfig(directory, false);
+  if (!percentage_loaded ||
+      std::abs(percentage_loaded.resolution_scale - 0.8f) > 1e-4f)
+    return 16;
+  {
+    std::ofstream output(directory / "config.ini", std::ios::trunc);
+    output << "[Video]\nresolution_scale=120%\n";
+  }
+  const auto upscaled_loaded =
+      moderngekko::frontend::LoadConfig(directory, false);
+  if (!upscaled_loaded ||
+      std::abs(upscaled_loaded.resolution_scale - 1.2f) > 1e-4f)
+    return 17;
+  {
+    std::ofstream output(directory / "config.ini", std::ios::trunc);
+    output << "[Video]\nresolution_scale=abc\n";
+  }
+  if (moderngekko::frontend::LoadConfig(directory, false))
+    return 18;
+
   if (!moderngekko::frontend::GenerateControllerConfig(
           directory, netplay_config.controllers, &error))
     return 3;

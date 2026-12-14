@@ -31,7 +31,7 @@ struct ModuleSource
 struct GraphicsSettings
 {
   std::string backend;
-  std::optional<int> internal_resolution_scale;
+  std::optional<float> internal_resolution_scale;
   bool widescreen_hack = false;
 };
 

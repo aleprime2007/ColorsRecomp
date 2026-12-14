@@ -8,19 +8,13 @@
 #include <vector>
 
 namespace moderngekko::frontend {
-struct ResolutionOption {
-  const char *text;
-  int dolphin_scale;
-};
-
 struct GraphicsBackendOption {
   const char *text;
   const char *value;
 };
 
 struct ConfigResult {
-  int dolphin_scale = 0;
-  std::string resolution;
+  float resolution_scale = 1;
 #if defined(_WIN32)
   std::string graphics_backend = "Direct3D";
 #elif defined(__APPLE__) && defined(__arm64__)
@@ -46,14 +40,13 @@ struct ConfigResult {
   explicit operator bool() const { return error.empty(); }
 };
 
-const std::vector<ResolutionOption> &SupportedResolutions();
 const std::vector<GraphicsBackendOption> &SupportedGraphicsBackends();
 ConfigResult LoadConfig(const std::filesystem::path &user_directory,
                         bool create_if_missing);
 bool SaveConfig(const std::filesystem::path &user_directory,
                 const ConfigResult &config, std::string *error);
 bool SaveConfig(const std::filesystem::path &user_directory,
-                std::string_view resolution, bool show_fps_in_title,
+                float resolution_scale, bool show_fps_in_title,
                 std::string_view controller, std::string *error);
 std::string
 ReadConfiguredController(const std::filesystem::path &user_directory);

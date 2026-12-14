@@ -619,7 +619,6 @@ int main(int argc, char** argv)
           moderngekko::GameInspectResult{{}, current_dol_error};
   if (current_metadata && !RequiredGameError(*current_metadata.metadata).empty())
     current_metadata = {{}, RequiredGameError(*current_metadata.metadata)};
-  const auto& resolutions = moderngekko::frontend::SupportedResolutions();
   const auto& graphics_backends =
       moderngekko::frontend::SupportedGraphicsBackends();
   bool show_fps_in_title = config.show_fps_in_title;
@@ -633,12 +632,6 @@ int main(int argc, char** argv)
   int netplay_port = config.netplay_port;
   bool automatic_buffer = config.netplay_buffer == "auto";
   int manual_buffer = automatic_buffer ? 5 : std::stoi(config.netplay_buffer);
-  int resolution_index = 0;
-  for (std::size_t i = 0; i < resolutions.size(); ++i)
-  {
-    if (config.resolution == resolutions[i].text)
-      resolution_index = static_cast<int>(i);
-  }
   int graphics_backend_index = 0;
   for (std::size_t i = 0; i < graphics_backends.size(); ++i)
   {
@@ -679,7 +672,7 @@ int main(int argc, char** argv)
       return false;
     }
     std::string error;
-    if (!moderngekko::frontend::SaveConfig(user_directory, resolutions[resolution_index].text,
+    if (!moderngekko::frontend::SaveConfig(user_directory, config.resolution_scale,
                                            show_fps_in_title, controllers[index].device, &error))
     {
       std::lock_guard lock(dialog.mutex);
@@ -690,7 +683,6 @@ int main(int argc, char** argv)
     configured_controllers = {selected_controller};
     config.controller = selected_controller;
     config.controllers = configured_controllers;
-    config.resolution = resolutions[resolution_index].text;
     config.show_fps_in_title = show_fps_in_title;
     controller_profile_exists = true;
     controller_status = std::move(message);
@@ -869,7 +861,6 @@ int main(int argc, char** argv)
                                    ? std::vector<std::string>{selected_controller}
                                    : configured_controllers;
           config.controller = config.controllers.front();
-          config.resolution = resolutions[resolution_index].text;
           config.show_fps_in_title = show_fps_in_title;
           std::string error;
           if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -897,7 +888,6 @@ int main(int argc, char** argv)
                                    ? std::vector<std::string>{selected_controller}
                                    : configured_controllers;
           config.controller = config.controllers.front();
-          config.resolution = resolutions[resolution_index].text;
           config.show_fps_in_title = show_fps_in_title;
           std::string error;
           if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
@@ -930,7 +920,6 @@ int main(int argc, char** argv)
         {
           const std::string previous = config.graphics_backend;
           config.graphics_backend = graphics_backends[i].value;
-          config.resolution = resolutions[resolution_index].text;
           config.show_fps_in_title = show_fps_in_title;
           config.controller = selected_controller;
           std::string error;
@@ -955,7 +944,6 @@ int main(int argc, char** argv)
     if (ImGui::Checkbox("Start in fullscreen", &fullscreen))
     {
       config.fullscreen = fullscreen;
-      config.resolution = resolutions[resolution_index].text;
       config.show_fps_in_title = show_fps_in_title;
       config.controller = selected_controller;
       std::string error;
@@ -968,35 +956,29 @@ int main(int argc, char** argv)
       }
     }
     ImGui::Spacing();
-    ImGui::TextUnformatted("Internal resolution (Dolphin EFB upscale)");
-    if (ImGui::BeginCombo("##resolution", resolutions[resolution_index].text))
+    ImGui::TextUnformatted("Internal resolution scale");
+    const float previous_resolution_scale = config.resolution_scale;
+    ImGui::SetNextItemWidth(260 * scale);
+    ImGui::SliderFloat("##resolution_scale", &config.resolution_scale, 0.5f, 2.0f,
+                       "%.2fx");
+    if (ImGui::IsItemDeactivatedAfterEdit())
     {
-      for (std::size_t i = 0; i < resolutions.size(); ++i)
+      std::string error;
+      if (!moderngekko::frontend::SaveConfig(user_directory, config.resolution_scale,
+                                             show_fps_in_title, selected_controller, &error))
       {
-        const bool selected = resolution_index == static_cast<int>(i);
-        if (ImGui::Selectable(resolutions[i].text, selected))
-        {
-          std::string error;
-          if (moderngekko::frontend::SaveConfig(user_directory, resolutions[i].text,
-                                                show_fps_in_title, selected_controller, &error))
-          {
-            resolution_index = static_cast<int>(i);
-            config.resolution = resolutions[i].text;
-          }
-          else
-          {
-            std::lock_guard lock(dialog.mutex);
-            dialog.error = std::move(error);
-          }
-        }
+        config.resolution_scale = previous_resolution_scale;
+        std::lock_guard lock(dialog.mutex);
+        dialog.error = std::move(error);
       }
-      ImGui::EndCombo();
     }
+    ImGui::SameLine();
+    ImGui::TextDisabled("1.00x renders at window size");
     const bool previous_show_fps_in_title = show_fps_in_title;
     if (ImGui::Checkbox("Show FPS in window title", &show_fps_in_title))
     {
       std::string error;
-      if (!moderngekko::frontend::SaveConfig(user_directory, resolutions[resolution_index].text,
+      if (!moderngekko::frontend::SaveConfig(user_directory, config.resolution_scale,
                                              show_fps_in_title, selected_controller, &error))
       {
         show_fps_in_title = previous_show_fps_in_title;
