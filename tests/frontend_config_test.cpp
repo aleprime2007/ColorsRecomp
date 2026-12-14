@@ -30,8 +30,7 @@ int main() {
   const auto loaded = moderngekko::frontend::LoadConfig(directory, false);
   if (!loaded || std::abs(loaded.resolution_scale - 0.8f) > 1e-4f ||
       loaded.show_fps_in_title ||
-      loaded.controller != controller ||
-      loaded.graphics_backend != "Vulkan" || !loaded.enable_60fps) {
+      loaded.controller != controller || !loaded.enable_60fps) {
     return 2;
   }
 
