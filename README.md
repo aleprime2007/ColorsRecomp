@@ -11,6 +11,7 @@ Sonic Colors Recompiled is a project that aims to port the original **Sonic Colo
 - **60 FPS**
 - **Widescreen Support (Extremely Experimental)**
 - **Graphics Mods and Custom Texture Loading**
+- **Dynamic Input Textures (controller button prompts)**
 
 
 ## Building
