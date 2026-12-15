@@ -14,6 +14,35 @@ Sonic Colors Recompiled is a project that aims to port the original **Sonic Colo
 - **Dynamic Input Textures (controller button prompts)**
 
 
+## Graphics Mods, Textures and Input Prompts
+
+Graphics mods, custom textures and dynamic input textures are enabled by
+default. Everything lives in the user directory (`%APPDATA%\ColorsRecomp` on
+Windows, `~/.local/share/ColorsRecomp` on Linux):
+
+| Path | Contents |
+| --- | --- |
+| `Mods/` | Graphics mods (Dolphin graphics mod JSON files, searched recursively) |
+| `Load/Textures/SNCE8P/` | Custom/HD textures for Sonic Colors |
+| `Load/DynamicInputTextures/SNCE8P/` | Dolphin dynamic input texture packs (button prompts) |
+
+Dynamic input textures are expanded at boot into `Load/Textures/<generated
+folder name>/`, so the same `custom_textures` switch controls both.
+
+Texture names are derived from the game's own hashes, so packs built for other
+games (for example Sonic Generations) do not match Sonic Colors. Use a
+Colors-specific pack, or dump and upscale this game's textures.
+
+Both features can be turned off in `config.ini` under `[Video]`, or with the
+runner flags:
+
+| Config key | Runner flags |
+| --- | --- |
+| `graphics_mods` | `--graphics-mods` / `--no-graphics-mods` |
+| `custom_textures` | `--custom-textures` / `--no-custom-textures` |
+
+The launcher exposes the same settings as checkboxes.
+
 ## Building
 
 **NOTE 1:** To correctly build the project you need to get your original copy of Sonic Colors (SNCE8P) and extract its content into the `game` directory.
