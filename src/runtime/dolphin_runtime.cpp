@@ -918,7 +918,14 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
     Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::Stretch);
     Config::SetBase(Config::GFX_WIDESCREEN_HACK, true);
   }
-  Config::SetBase(Config::GFX_MODS_ENABLE, true);
+  Config::SetBase(Config::GFX_MODS_ENABLE, impl->config.graphics.graphics_mods);
+  Config::SetBase(Config::GFX_HIRES_TEXTURES,
+                  impl->config.graphics.custom_textures);
+  Config::SetBase(Config::GFX_CACHE_HIRES_TEXTURES,
+                  impl->config.graphics.custom_textures);
+  std::fprintf(stderr, "[video] graphics mods %s; custom textures %s\n",
+               impl->config.graphics.graphics_mods ? "enabled" : "disabled",
+               impl->config.graphics.custom_textures ? "enabled" : "disabled");
 
   // Game stats
   Config::SetBase(Config::GFX_SHOW_FPS, true);

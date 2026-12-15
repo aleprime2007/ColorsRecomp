@@ -51,6 +51,8 @@ void Usage() {
                "       [--wayland] [-X11] [--headless] [--allow-interpreter]\n"
                "       [--cache-affinity | --no-cache-affinity]\n"
                "       [--60fps | --no-60fps]\n"
+               "       [--graphics-mods | --no-graphics-mods]\n"
+               "       [--custom-textures | --no-custom-textures]\n"
                "       [--netplay-host | --netplay-join <host>] "
                "[--netplay-port <port>]\n"
                "       [--nickname <name>] [--buffer <auto|1-20>] "
@@ -168,6 +170,8 @@ int RunMain(int argc, char **argv) {
 #endif
   std::filesystem::path module_path;
   bool use_default_mods = true;
+  std::optional<bool> cli_graphics_mods;
+  std::optional<bool> cli_custom_textures;
   std::optional<moderngekko::frontend::NetplayRole> netplay_role;
   std::string netplay_address;
   std::optional<std::uint16_t> netplay_port;
@@ -232,6 +236,14 @@ int RunMain(int argc, char **argv) {
       SetEnvironment("COLORS_60FPS", "1");
     else if (arg == "--no-60fps")
       SetEnvironment("COLORS_60FPS", "0");
+    else if (arg == "--graphics-mods")
+      cli_graphics_mods = true;
+    else if (arg == "--no-graphics-mods")
+      cli_graphics_mods = false;
+    else if (arg == "--custom-textures")
+      cli_custom_textures = true;
+    else if (arg == "--no-custom-textures")
+      cli_custom_textures = false;
     else if (arg == "--netplay-host")
       netplay_role = moderngekko::frontend::NetplayRole::Host;
     else if (arg == "--netplay-join") {
@@ -288,6 +300,10 @@ int RunMain(int argc, char **argv) {
   config.graphics.widescreen_hack = frontend_config.widescreen_hack;
   config.show_fps_in_title = frontend_config.show_fps_in_title;
   config.enable_60fps = frontend_config.enable_60fps;
+  config.graphics.graphics_mods =
+      cli_graphics_mods.value_or(frontend_config.graphics_mods);
+  config.graphics.custom_textures =
+      cli_custom_textures.value_or(frontend_config.custom_textures);
   if (use_default_mods) {
     config.mod_directories.push_back(executable_directory / "Mods");
     config.mod_directories.push_back(config.user_directory / "Mods");

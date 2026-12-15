@@ -30,6 +30,8 @@ struct ConfigResult {
   bool widescreen_hack = false;
   bool enable_60fps = true;
   bool show_fps_in_title = true;
+  bool graphics_mods = true;
+  bool custom_textures = true;
 
   // Input
   std::string controller;

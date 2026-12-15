@@ -10,6 +10,7 @@ Sonic Colors Recompiled is a project that aims to port the original **Sonic Colo
 - **Support for 4K**
 - **60 FPS**
 - **Widescreen Support (Extremely Experimental)**
+- **Graphics Mods and Custom Texture Loading**
 
 
 ## Building

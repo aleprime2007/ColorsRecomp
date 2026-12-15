@@ -87,8 +87,15 @@ bool ParseBoolean(const std::string &value, bool *result) {
   return false;
 }
 
-bool ParseFloat(std::string value, float *result) {
+// Accepts both fractions ("0.8") and percentages ("80%") so hand-edited
+// configs stay convenient.
+bool ParseResolutionScale(std::string value, float *result) {
   value = Trim(std::move(value));
+  bool percent = false;
+  if (!value.empty() && value.back() == '%') {
+    percent = true;
+    value.pop_back();
+  }
   if (value.empty())
     return false;
   errno = 0;
@@ -97,7 +104,7 @@ bool ParseFloat(std::string value, float *result) {
   if (errno == ERANGE || end != value.c_str() + value.size() ||
       !std::isfinite(parsed))
     return false;
-  *result = parsed;
+  *result = percent ? parsed / 100.0f : parsed;
   return true;
 }
 
@@ -168,9 +175,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     const std::string raw_value = Trim(trimmed.substr(separator + 1));
     const std::string value = Lower(raw_value);
     if (key == "resolution_scale") {
-      if (!ParseFloat(raw_value, &config.resolution_scale))
+      if (!ParseResolutionScale(raw_value, &config.resolution_scale))
         return {.error = "resolution_scale must be a number between 0.5 and 2.0"};
-    } else if (key == "graphics_backend") {
+    } else if (key == "backend" || key == "graphics_backend") {
       config.graphics_backend = NormalizeGraphicsBackend(raw_value);
       if (config.graphics_backend.empty())
 #if defined(_WIN32)
@@ -204,6 +211,13 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     } else if (key == "60fps" || key == "enable_60fps") {
       if (!ParseBoolean(value, &config.enable_60fps))
         return {.error = "60fps must be true or false"};
+    } else if (key == "graphics_mods" || key == "enable_graphics_mods") {
+      if (!ParseBoolean(value, &config.graphics_mods))
+        return {.error = "graphics_mods must be true or false"};
+    } else if (key == "custom_textures" || key == "enable_custom_textures" ||
+               key == "texture_loading") {
+      if (!ParseBoolean(value, &config.custom_textures))
+        return {.error = "custom_textures must be true or false"};
     } else if (key == "anti_aliasing") {
 
     } else if (key == "nickname")
@@ -312,6 +326,8 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
        << "widescreen_hack=" << (config.widescreen_hack ? "true" : "false") << '\n'
        << "60fps=" << (config.enable_60fps ? "true" : "false") << '\n'
        << "show_fps_in_title=" << (config.show_fps_in_title ? "true" : "false") << '\n'
+       << "graphics_mods=" << (config.graphics_mods ? "true" : "false") << '\n'
+       << "custom_textures=" << (config.custom_textures ? "true" : "false") << '\n'
        << "\n[Input]\n";
   for (std::size_t i = 0; i < config.controllers.size() && i < 4; ++i) {
     if (config.controllers[i].find_first_of("\r\n") != std::string::npos) {

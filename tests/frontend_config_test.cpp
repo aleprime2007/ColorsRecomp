@@ -105,6 +105,38 @@ int main() {
   if (moderngekko::frontend::LoadConfig(directory, false))
     return 18;
 
+  // Graphics mods and custom texture loading default to enabled.
+  if (!loaded.graphics_mods || !loaded.custom_textures)
+    return 19;
+  {
+    moderngekko::frontend::ConfigResult toggled = netplay_config;
+    toggled.graphics_mods = false;
+    toggled.custom_textures = false;
+    if (!moderngekko::frontend::SaveConfig(directory, toggled, &error))
+      return 20;
+  }
+  const auto toggles_disabled =
+      moderngekko::frontend::LoadConfig(directory, false);
+  if (!toggles_disabled || toggles_disabled.graphics_mods ||
+      toggles_disabled.custom_textures)
+    return 21;
+  // Hand-edited aliases must work too.
+  {
+    std::ofstream output(directory / "config.ini", std::ios::trunc);
+    output << "[Video]\ngraphics_mods=off\ncustom_textures=yes\n";
+  }
+  const auto toggles_text =
+      moderngekko::frontend::LoadConfig(directory, false);
+  if (!toggles_text || toggles_text.graphics_mods ||
+      !toggles_text.custom_textures)
+    return 22;
+  {
+    std::ofstream output(directory / "config.ini", std::ios::trunc);
+    output << "[Video]\ngraphics_mods=maybe\n";
+  }
+  if (moderngekko::frontend::LoadConfig(directory, false))
+    return 23;
+
   if (!moderngekko::frontend::GenerateControllerConfig(
           directory, netplay_config.controllers, &error))
     return 3;

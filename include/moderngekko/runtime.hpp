@@ -33,6 +33,10 @@ struct GraphicsSettings
   std::string backend;
   std::optional<float> internal_resolution_scale;
   bool widescreen_hack = false;
+  // Dolphin's graphics-mod system (per-game GraphicMods JSON + actions).
+  bool graphics_mods = true;
+  // Custom/HD texture loading from <user>/Load/Textures/<game id>.
+  bool custom_textures = true;
 };
 
 struct AudioSettings

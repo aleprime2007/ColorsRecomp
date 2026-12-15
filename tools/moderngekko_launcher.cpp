@@ -956,6 +956,39 @@ int main(int argc, char** argv)
       }
     }
     ImGui::Spacing();
+    bool graphics_mods = config.graphics_mods;
+    if (ImGui::Checkbox("Enable graphics mods", &graphics_mods))
+    {
+      const bool previous_graphics_mods = config.graphics_mods;
+      config.graphics_mods = graphics_mods;
+      config.show_fps_in_title = show_fps_in_title;
+      config.controller = selected_controller;
+      std::string error;
+      if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
+      {
+        graphics_mods = previous_graphics_mods;
+        config.graphics_mods = previous_graphics_mods;
+        std::lock_guard lock(dialog.mutex);
+        dialog.error = std::move(error);
+      }
+    }
+    bool custom_textures = config.custom_textures;
+    if (ImGui::Checkbox("Load custom textures", &custom_textures))
+    {
+      const bool previous_custom_textures = config.custom_textures;
+      config.custom_textures = custom_textures;
+      config.show_fps_in_title = show_fps_in_title;
+      config.controller = selected_controller;
+      std::string error;
+      if (!moderngekko::frontend::SaveConfig(user_directory, config, &error))
+      {
+        custom_textures = previous_custom_textures;
+        config.custom_textures = previous_custom_textures;
+        std::lock_guard lock(dialog.mutex);
+        dialog.error = std::move(error);
+      }
+    }
+    ImGui::Spacing();
     ImGui::TextUnformatted("Internal resolution scale");
     const float previous_resolution_scale = config.resolution_scale;
     ImGui::SetNextItemWidth(260 * scale);
