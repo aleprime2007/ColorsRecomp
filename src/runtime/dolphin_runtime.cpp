@@ -918,6 +918,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
     Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::Stretch);
     Config::SetBase(Config::GFX_WIDESCREEN_HACK, true);
   }
+  Config::SetBase(Config::GFX_MODS_ENABLE, true);
 
   // Game stats
   Config::SetBase(Config::GFX_SHOW_FPS, true);

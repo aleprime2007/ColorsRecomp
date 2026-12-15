@@ -87,15 +87,8 @@ bool ParseBoolean(const std::string &value, bool *result) {
   return false;
 }
 
-// Accepts both fractions ("0.8") and percentages ("80%") so hand-edited
-// configs stay convenient.
-bool ParseResolutionScale(std::string value, float *result) {
+bool ParseFloat(std::string value, float *result) {
   value = Trim(std::move(value));
-  bool percent = false;
-  if (!value.empty() && value.back() == '%') {
-    percent = true;
-    value.pop_back();
-  }
   if (value.empty())
     return false;
   errno = 0;
@@ -104,13 +97,13 @@ bool ParseResolutionScale(std::string value, float *result) {
   if (errno == ERANGE || end != value.c_str() + value.size() ||
       !std::isfinite(parsed))
     return false;
-  *result = percent ? parsed / 100.0f : parsed;
+  *result = parsed;
   return true;
 }
 
-std::string FormatResolutionScale(float scale) {
+std::string FormatFloat(float value, int precision) {
   std::ostringstream output;
-  output << std::setprecision(4) << std::defaultfloat << scale;
+  output << std::setprecision(precision) << std::defaultfloat << value;
   return output.str();
 }
 
@@ -175,9 +168,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     const std::string raw_value = Trim(trimmed.substr(separator + 1));
     const std::string value = Lower(raw_value);
     if (key == "resolution_scale") {
-      if (!ParseResolutionScale(raw_value, &config.resolution_scale))
+      if (!ParseFloat(raw_value, &config.resolution_scale))
         return {.error = "resolution_scale must be a number between 0.5 and 2.0"};
-    } else if (key == "backend" || key == "graphics_backend") {
+    } else if (key == "graphics_backend") {
       config.graphics_backend = NormalizeGraphicsBackend(raw_value);
       if (config.graphics_backend.empty())
 #if defined(_WIN32)
@@ -211,6 +204,8 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     } else if (key == "60fps" || key == "enable_60fps") {
       if (!ParseBoolean(value, &config.enable_60fps))
         return {.error = "60fps must be true or false"};
+    } else if (key == "anti_aliasing") {
+
     } else if (key == "nickname")
       config.netplay_nickname = raw_value;
     else if (key == "address")
@@ -311,7 +306,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
   file << "# Sonic Colors Recompiled settings\n"
           "\n[Video]\n"
           "backend=" << graphics_backend << '\n'
-       << "resolution_scale=" << FormatResolutionScale(config.resolution_scale) << '\n'
+       << "resolution_scale=" << FormatFloat(config.resolution_scale, 2) << '\n'
        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
        << "vsync=" << (config.vsync ? "true" : "false") << '\n'
        << "widescreen_hack=" << (config.widescreen_hack ? "true" : "false") << '\n'

@@ -14,7 +14,7 @@ struct GraphicsBackendOption {
 };
 
 struct ConfigResult {
-  float resolution_scale = 1;
+  // Video
 #if defined(_WIN32)
   std::string graphics_backend = "Direct3D";
 #elif defined(__APPLE__) && defined(__arm64__)
@@ -24,13 +24,18 @@ struct ConfigResult {
 #else
   std::string graphics_backend = "Vulkan";
 #endif
-  std::string controller;
-  std::vector<std::string> controllers;
-  bool show_fps_in_title = true;
+  float resolution_scale = 1;
   bool fullscreen = false;
   bool vsync = true;
   bool widescreen_hack = false;
   bool enable_60fps = true;
+  bool show_fps_in_title = true;
+
+  // Input
+  std::string controller;
+  std::vector<std::string> controllers;
+
+  // Netplay
   std::string netplay_nickname = "Player";
   std::string netplay_address = "127.0.0.1";
   std::uint16_t netplay_port = 2626;
