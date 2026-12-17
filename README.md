@@ -110,6 +110,10 @@ or use the CMake target:
 cmake --build build --target run-colors
 ```
 
+Press **Alt+Enter** to toggle fullscreen and **Esc** to quit. The launcher's
+"Start in fullscreen" checkbox (or `fullscreen=true` in `config.ini`) opens the
+game fullscreen directly.
+
 Environment overrides for the runner script:
 
 | Variable | Default | Meaning |
