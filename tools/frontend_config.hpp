@@ -25,7 +25,7 @@ struct ConfigResult {
   std::string graphics_backend = "Vulkan";
 #endif
   float resolution_scale = 1;
-  // "None", "MSAAx2/4/8" or "SMAAx2/4/8".
+  // "None", "MSAAx2/4/8" or "SSAAx2/4/8".
   std::string anti_aliasing = "None";
   bool fullscreen = true;
   bool vsync = true;
@@ -51,9 +51,9 @@ struct ConfigResult {
 
 const std::vector<GraphicsBackendOption> &SupportedGraphicsBackends();
 
-// Canonicalizes anti-aliasing input ("none", "msaa4", "SMAAx2", "ssaax8", ...)
-// to "None", "MSAAx{2|4|8}" or "SMAAx{2|4|8}".  "ssaa" is accepted as an
-// alias for the SMAA/supersampling mode.  Returns false for anything else.
+// Canonicalizes anti-aliasing input ("none", "msaa4", "SSAAx2", "ssaax8", ...)
+// to "None", "MSAAx{2|4|8}" or "SSAAx{2|4|8}".  Returns false for anything
+// else.
 bool ParseAntiAliasing(std::string value, std::string *result);
 
 ConfigResult LoadConfig(const std::filesystem::path &user_directory,

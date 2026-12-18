@@ -149,14 +149,14 @@ int main() {
   if (moderngekko::frontend::LoadConfig(directory, false).anti_aliasing !=
       "MSAAx4")
     return 26;
-  // Hand-edited spellings are normalized, including the SSAA alias.
+  // Hand-edited lowercase spellings are normalized.
   {
     std::ofstream output(directory / "config.ini", std::ios::trunc);
-    output << "[Video]\nanti_aliasing=smaax2\n";
+    output << "[Video]\nanti_aliasing=ssaax2\n";
   }
-  const auto smaa_loaded =
+  const auto ssaa_loaded =
       moderngekko::frontend::LoadConfig(directory, false);
-  if (!smaa_loaded || smaa_loaded.anti_aliasing != "SMAAx2")
+  if (!ssaa_loaded || ssaa_loaded.anti_aliasing != "SSAAx2")
     return 27;
   {
     std::ofstream output(directory / "config.ini", std::ios::trunc);
@@ -183,10 +183,12 @@ int main() {
       parsed_aa != "None")
     return 31;
   if (!moderngekko::frontend::ParseAntiAliasing("ssaa4", &parsed_aa) ||
-      parsed_aa != "SMAAx4")
+      parsed_aa != "SSAAx4")
     return 32;
   if (moderngekko::frontend::ParseAntiAliasing("fxaa", &parsed_aa))
     return 33;
+  if (moderngekko::frontend::ParseAntiAliasing("smaa4", &parsed_aa))
+    return 34;
 
   if (!moderngekko::frontend::GenerateControllerConfig(
           directory, netplay_config.controllers, &error))

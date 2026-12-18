@@ -45,9 +45,9 @@ runner flags:
 The launcher exposes the same settings as checkboxes.
 
 Anti-aliasing is set with `anti_aliasing` under `[Video]` (`None`,
-`MSAAx2/4/8` or `SMAAx2/4/8`, default `None`), the launcher's Anti-aliasing
-dropdown, or `--anti-aliasing <mode>`. `SMAAxN` drives the renderer's
-supersampling (SSAA) path at Nx; it is not morphological SMAA.
+`MSAAx2/4/8` or `SSAAx2/4/8`, default `None`), the launcher's Anti-aliasing
+dropdown, or `--anti-aliasing <mode>`. `MSAAxN` uses multisampling and
+`SSAAxN` uses supersampling at Nx.
 
 ## Building
 

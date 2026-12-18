@@ -140,15 +140,11 @@ bool ParseAntiAliasing(std::string value, std::string *result) {
   }
 
   bool msaa = false;
-  bool smaa = false;
   std::string_view suffix;
   if (lower.starts_with("msaa")) {
     msaa = true;
     suffix = std::string_view(lower).substr(4);
-  } else if (lower.starts_with("smaa") || lower.starts_with("ssaa")) {
-    // The vendored renderer's second mode is supersampling (SSAA); "SMAA" is
-    // the name this setting exposes it under.
-    smaa = true;
+  } else if (lower.starts_with("ssaa")) {
     suffix = std::string_view(lower).substr(4);
   } else {
     return false;
@@ -167,7 +163,7 @@ bool ParseAntiAliasing(std::string value, std::string *result) {
   if (scale != 2 && scale != 4 && scale != 8)
     return false;
 
-  *result = (msaa ? "MSAAx" : "SMAAx") + std::to_string(scale);
+  *result = (msaa ? "MSAAx" : "SSAAx") + std::to_string(scale);
   return true;
 }
 
@@ -260,7 +256,7 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     } else if (key == "anti_aliasing") {
       if (!ParseAntiAliasing(raw_value, &config.anti_aliasing))
         return {.error = "anti_aliasing must be None, MSAAx2/4/8 or "
-                         "SMAAx2/4/8"};
+                         "SSAAx2/4/8"};
     } else if (key == "nickname")
       config.netplay_nickname = raw_value;
     else if (key == "address")
@@ -317,7 +313,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
   std::string anti_aliasing;
   if (!ParseAntiAliasing(config.anti_aliasing, &anti_aliasing)) {
     if (error)
-      *error = "anti_aliasing must be None, MSAAx2/4/8 or SMAAx2/4/8";
+      *error = "anti_aliasing must be None, MSAAx2/4/8 or SSAAx2/4/8";
     return false;
   }
   if (!std::isfinite(config.resolution_scale) || config.resolution_scale < 0.5f ||

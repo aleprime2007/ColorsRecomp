@@ -77,8 +77,8 @@ struct AntiAliasingSelection {
   bool supersampling = false;
 };
 
-// The frontend stores canonical "None"/"MSAAxN"/"SMAAxN" strings, but accept
-// lowercase and the SSAA spelling as well for direct RuntimeConfig users.
+// The frontend stores canonical "None"/"MSAAxN"/"SSAAxN" strings, but accept
+// lowercase as well for direct RuntimeConfig users.
 AntiAliasingSelection ParseAntiAliasingSelection(std::string_view value) {
   AntiAliasingSelection selection;
   std::string lower(value);
@@ -89,9 +89,7 @@ AntiAliasingSelection ParseAntiAliasingSelection(std::string_view value) {
   bool supersampling = false;
   if (lower.starts_with("msaa")) {
     // Multisampling.
-  } else if (lower.starts_with("smaa") || lower.starts_with("ssaa")) {
-    // The renderer's second mode is supersampling; "SMAA" is the frontend
-    // name for it.
+  } else if (lower.starts_with("ssaa")) {
     supersampling = true;
   } else {
     return selection;
@@ -1075,7 +1073,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   else
     std::fprintf(stderr, "[video] anti-aliasing: %ux %s\n",
                  anti_aliasing.samples,
-                 anti_aliasing.supersampling ? "SMAA (supersampling)" : "MSAA");
+                 anti_aliasing.supersampling ? "SSAA" : "MSAA");
   Config::SetBase(Config::GFX_SHADER_CACHE, true);
   Config::SetBase(Config::GFX_SHADER_COMPILATION_MODE,
                   ShaderCompilationMode::AsynchronousUberShaders);

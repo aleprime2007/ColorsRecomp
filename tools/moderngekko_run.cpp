@@ -53,7 +53,7 @@ void Usage() {
                "       [--60fps | --no-60fps]\n"
                "       [--graphics-mods | --no-graphics-mods]\n"
                "       [--custom-textures | --no-custom-textures]\n"
-               "       [--anti-aliasing <None|MSAAx2/4/8|SMAAx2/4/8>]\n"
+               "       [--anti-aliasing <None|MSAAx2/4/8|SSAAx2/4/8>]\n"
                "       [--netplay-host | --netplay-join <host>] "
                "[--netplay-port <port>]\n"
                "       [--nickname <name>] [--buffer <auto|1-20>] "
@@ -251,7 +251,7 @@ int RunMain(int argc, char **argv) {
       if (!moderngekko::frontend::ParseAntiAliasing(value("--anti-aliasing"),
                                                     &parsed)) {
         std::cerr << "--anti-aliasing must be None, MSAAx2/4/8 or "
-                     "SMAAx2/4/8\n";
+                     "SSAAx2/4/8\n";
         return 2;
       }
       cli_anti_aliasing = std::move(parsed);

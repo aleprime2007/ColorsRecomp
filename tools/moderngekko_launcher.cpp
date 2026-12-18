@@ -624,7 +624,7 @@ int main(int argc, char** argv)
   bool show_fps_in_title = config.show_fps_in_title;
   bool fullscreen = config.fullscreen;
   constexpr std::array<const char*, 7> anti_aliasing_options = {
-      "None", "MSAAx2", "MSAAx4", "MSAAx8", "SMAAx2", "SMAAx4", "SMAAx8"};
+      "None", "MSAAx2", "MSAAx4", "MSAAx8", "SSAAx2", "SSAAx4", "SSAAx8"};
   int anti_aliasing_index = 0;
   for (std::size_t i = 0; i < anti_aliasing_options.size(); ++i) {
     if (config.anti_aliasing == anti_aliasing_options[i])
