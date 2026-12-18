@@ -12,6 +12,7 @@ Sonic Colors Recompiled is a project that aims to port the original **Sonic Colo
 - **Widescreen Support (Extremely Experimental)**
 - **Graphics Mods and Custom Texture Loading**
 - **Dynamic Input Textures (controller button prompts)**
+- **Anti-Aliasing (MSAA and supersampled AA)**
 
 
 ## Graphics Mods, Textures and Input Prompts
@@ -42,6 +43,11 @@ runner flags:
 | `custom_textures` | `--custom-textures` / `--no-custom-textures` |
 
 The launcher exposes the same settings as checkboxes.
+
+Anti-aliasing is set with `anti_aliasing` under `[Video]` (`None`,
+`MSAAx2/4/8` or `SMAAx2/4/8`, default `None`), the launcher's Anti-aliasing
+dropdown, or `--anti-aliasing <mode>`. `SMAAxN` drives the renderer's
+supersampling (SSAA) path at Nx; it is not morphological SMAA.
 
 ## Building
 

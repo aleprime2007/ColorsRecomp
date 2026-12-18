@@ -46,6 +46,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -70,6 +71,49 @@ std::string s_window_title;
 bool s_show_fps_in_title = true;
 bool s_external_ui_common = false;
 std::unique_ptr<BootSessionData> s_boot_session_data;
+
+struct AntiAliasingSelection {
+  unsigned int samples = 1;
+  bool supersampling = false;
+};
+
+// The frontend stores canonical "None"/"MSAAxN"/"SMAAxN" strings, but accept
+// lowercase and the SSAA spelling as well for direct RuntimeConfig users.
+AntiAliasingSelection ParseAntiAliasingSelection(std::string_view value) {
+  AntiAliasingSelection selection;
+  std::string lower(value);
+  std::ranges::transform(lower, lower.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+
+  bool supersampling = false;
+  if (lower.starts_with("msaa")) {
+    // Multisampling.
+  } else if (lower.starts_with("smaa") || lower.starts_with("ssaa")) {
+    // The renderer's second mode is supersampling; "SMAA" is the frontend
+    // name for it.
+    supersampling = true;
+  } else {
+    return selection;
+  }
+
+  std::string_view suffix(lower);
+  suffix.remove_prefix(4);
+  if (!suffix.empty() && suffix.front() == 'x')
+    suffix.remove_prefix(1);
+  unsigned int samples = 0;
+  const auto parsed =
+      std::from_chars(suffix.data(), suffix.data() + suffix.size(), samples);
+  if (suffix.empty() || parsed.ec != std::errc{} ||
+      parsed.ptr != suffix.data() + suffix.size() ||
+      (samples != 2 && samples != 4 && samples != 8)) {
+    return selection;
+  }
+
+  selection.samples = samples;
+  selection.supersampling = supersampling;
+  return selection;
+}
 
 std::string FormatWindowTitle(const std::string &title, double fps) {
   if (!std::isfinite(fps) || fps < 0.0)
@@ -1022,6 +1066,16 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   Config::SetBase(Config::GFX_EFB_SCALE_MULTIPLIER, internal_resolution_scale);
   std::fprintf(stderr, "[video] internal resolution: %.0f%% of window size\n",
                internal_resolution_scale * 100.0f);
+  const AntiAliasingSelection anti_aliasing =
+      ParseAntiAliasingSelection(impl->config.graphics.anti_aliasing);
+  Config::SetBase(Config::GFX_MSAA, anti_aliasing.samples);
+  Config::SetBase(Config::GFX_SSAA, anti_aliasing.supersampling);
+  if (anti_aliasing.samples <= 1)
+    std::fprintf(stderr, "[video] anti-aliasing: none\n");
+  else
+    std::fprintf(stderr, "[video] anti-aliasing: %ux %s\n",
+                 anti_aliasing.samples,
+                 anti_aliasing.supersampling ? "SMAA (supersampling)" : "MSAA");
   Config::SetBase(Config::GFX_SHADER_CACHE, true);
   Config::SetBase(Config::GFX_SHADER_COMPILATION_MODE,
                   ShaderCompilationMode::AsynchronousUberShaders);

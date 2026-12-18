@@ -137,6 +137,57 @@ int main() {
   if (moderngekko::frontend::LoadConfig(directory, false))
     return 23;
 
+  // Anti-aliasing defaults to None and round-trips through the canonical form.
+  if (loaded.anti_aliasing != "None")
+    return 24;
+  {
+    moderngekko::frontend::ConfigResult anti_aliased = netplay_config;
+    anti_aliased.anti_aliasing = "MSAAx4";
+    if (!moderngekko::frontend::SaveConfig(directory, anti_aliased, &error))
+      return 25;
+  }
+  if (moderngekko::frontend::LoadConfig(directory, false).anti_aliasing !=
+      "MSAAx4")
+    return 26;
+  // Hand-edited spellings are normalized, including the SSAA alias.
+  {
+    std::ofstream output(directory / "config.ini", std::ios::trunc);
+    output << "[Video]\nanti_aliasing=smaax2\n";
+  }
+  const auto smaa_loaded =
+      moderngekko::frontend::LoadConfig(directory, false);
+  if (!smaa_loaded || smaa_loaded.anti_aliasing != "SMAAx2")
+    return 27;
+  {
+    std::ofstream output(directory / "config.ini", std::ios::trunc);
+    output << "[Video]\nanti_aliasing=msaa8\n";
+  }
+  const auto msaa_loaded =
+      moderngekko::frontend::LoadConfig(directory, false);
+  if (!msaa_loaded || msaa_loaded.anti_aliasing != "MSAAx8")
+    return 28;
+  {
+    std::ofstream output(directory / "config.ini", std::ios::trunc);
+    output << "[Video]\nanti_aliasing=MSAAx3\n";
+  }
+  if (moderngekko::frontend::LoadConfig(directory, false))
+    return 29;
+  {
+    moderngekko::frontend::ConfigResult invalid_aa = netplay_config;
+    invalid_aa.anti_aliasing = "FXAA";
+    if (moderngekko::frontend::SaveConfig(directory, invalid_aa, &error))
+      return 30;
+  }
+  std::string parsed_aa;
+  if (!moderngekko::frontend::ParseAntiAliasing("off", &parsed_aa) ||
+      parsed_aa != "None")
+    return 31;
+  if (!moderngekko::frontend::ParseAntiAliasing("ssaa4", &parsed_aa) ||
+      parsed_aa != "SMAAx4")
+    return 32;
+  if (moderngekko::frontend::ParseAntiAliasing("fxaa", &parsed_aa))
+    return 33;
+
   if (!moderngekko::frontend::GenerateControllerConfig(
           directory, netplay_config.controllers, &error))
     return 3;

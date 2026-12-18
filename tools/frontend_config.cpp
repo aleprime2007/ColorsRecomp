@@ -132,6 +132,45 @@ std::string_view ControllerSectionPrefix() {
 
 } // namespace
 
+bool ParseAntiAliasing(std::string value, std::string *result) {
+  const std::string lower = Lower(Trim(std::move(value)));
+  if (lower == "none" || lower == "off" || lower == "disabled") {
+    *result = "None";
+    return true;
+  }
+
+  bool msaa = false;
+  bool smaa = false;
+  std::string_view suffix;
+  if (lower.starts_with("msaa")) {
+    msaa = true;
+    suffix = std::string_view(lower).substr(4);
+  } else if (lower.starts_with("smaa") || lower.starts_with("ssaa")) {
+    // The vendored renderer's second mode is supersampling (SSAA); "SMAA" is
+    // the name this setting exposes it under.
+    smaa = true;
+    suffix = std::string_view(lower).substr(4);
+  } else {
+    return false;
+  }
+
+  if (!suffix.empty() && suffix.front() == 'x')
+    suffix.remove_prefix(1);
+  if (suffix.empty())
+    return false;
+  unsigned int scale = 0;
+  const auto parsed =
+      std::from_chars(suffix.data(), suffix.data() + suffix.size(), scale);
+  if (parsed.ec != std::errc{} ||
+      parsed.ptr != suffix.data() + suffix.size())
+    return false;
+  if (scale != 2 && scale != 4 && scale != 8)
+    return false;
+
+  *result = (msaa ? "MSAAx" : "SMAAx") + std::to_string(scale);
+  return true;
+}
+
 const std::vector<GraphicsBackendOption> &SupportedGraphicsBackends() {
   static const std::vector<GraphicsBackendOption> backends = {
       {"Vulkan", "Vulkan"},
@@ -219,7 +258,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
       if (!ParseBoolean(value, &config.custom_textures))
         return {.error = "custom_textures must be true or false"};
     } else if (key == "anti_aliasing") {
-
+      if (!ParseAntiAliasing(raw_value, &config.anti_aliasing))
+        return {.error = "anti_aliasing must be None, MSAAx2/4/8 or "
+                         "SMAAx2/4/8"};
     } else if (key == "nickname")
       config.netplay_nickname = raw_value;
     else if (key == "address")
@@ -273,6 +314,12 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
                 std::string *error) {
   const std::string graphics_backend =
       UnnormalizeGraphicsBackend(config.graphics_backend);
+  std::string anti_aliasing;
+  if (!ParseAntiAliasing(config.anti_aliasing, &anti_aliasing)) {
+    if (error)
+      *error = "anti_aliasing must be None, MSAAx2/4/8 or SMAAx2/4/8";
+    return false;
+  }
   if (!std::isfinite(config.resolution_scale) || config.resolution_scale < 0.5f ||
       config.resolution_scale > 2.0f) {
     if (error)
@@ -321,6 +368,7 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
           "\n[Video]\n"
           "backend=" << graphics_backend << '\n'
        << "resolution_scale=" << FormatFloat(config.resolution_scale, 2) << '\n'
+       << "anti_aliasing=" << anti_aliasing << '\n'
        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
        << "vsync=" << (config.vsync ? "true" : "false") << '\n'
        << "widescreen_hack=" << (config.widescreen_hack ? "true" : "false") << '\n'

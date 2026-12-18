@@ -53,6 +53,7 @@ void Usage() {
                "       [--60fps | --no-60fps]\n"
                "       [--graphics-mods | --no-graphics-mods]\n"
                "       [--custom-textures | --no-custom-textures]\n"
+               "       [--anti-aliasing <None|MSAAx2/4/8|SMAAx2/4/8>]\n"
                "       [--netplay-host | --netplay-join <host>] "
                "[--netplay-port <port>]\n"
                "       [--nickname <name>] [--buffer <auto|1-20>] "
@@ -172,6 +173,7 @@ int RunMain(int argc, char **argv) {
   bool use_default_mods = true;
   std::optional<bool> cli_graphics_mods;
   std::optional<bool> cli_custom_textures;
+  std::optional<std::string> cli_anti_aliasing;
   std::optional<moderngekko::frontend::NetplayRole> netplay_role;
   std::string netplay_address;
   std::optional<std::uint16_t> netplay_port;
@@ -244,7 +246,16 @@ int RunMain(int argc, char **argv) {
       cli_custom_textures = true;
     else if (arg == "--no-custom-textures")
       cli_custom_textures = false;
-    else if (arg == "--netplay-host")
+    else if (arg == "--anti-aliasing") {
+      std::string parsed;
+      if (!moderngekko::frontend::ParseAntiAliasing(value("--anti-aliasing"),
+                                                    &parsed)) {
+        std::cerr << "--anti-aliasing must be None, MSAAx2/4/8 or "
+                     "SMAAx2/4/8\n";
+        return 2;
+      }
+      cli_anti_aliasing = std::move(parsed);
+    } else if (arg == "--netplay-host")
       netplay_role = moderngekko::frontend::NetplayRole::Host;
     else if (arg == "--netplay-join") {
       netplay_role = moderngekko::frontend::NetplayRole::Join;
@@ -304,6 +315,8 @@ int RunMain(int argc, char **argv) {
       cli_graphics_mods.value_or(frontend_config.graphics_mods);
   config.graphics.custom_textures =
       cli_custom_textures.value_or(frontend_config.custom_textures);
+  config.graphics.anti_aliasing =
+      cli_anti_aliasing.value_or(frontend_config.anti_aliasing);
   if (use_default_mods) {
     config.mod_directories.push_back(executable_directory / "Mods");
     config.mod_directories.push_back(config.user_directory / "Mods");

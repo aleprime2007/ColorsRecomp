@@ -32,6 +32,8 @@ struct GraphicsSettings
 {
   std::string backend;
   std::optional<float> internal_resolution_scale;
+  // "None", "MSAAx2/4/8" or "SMAAx2/4/8" (supersampling).
+  std::string anti_aliasing = "None";
   bool widescreen_hack = false;
   // Dolphin's graphics-mod system (per-game GraphicMods JSON + actions).
   bool graphics_mods = true;

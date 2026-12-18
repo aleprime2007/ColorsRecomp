@@ -623,6 +623,13 @@ int main(int argc, char** argv)
       moderngekko::frontend::SupportedGraphicsBackends();
   bool show_fps_in_title = config.show_fps_in_title;
   bool fullscreen = config.fullscreen;
+  constexpr std::array<const char*, 7> anti_aliasing_options = {
+      "None", "MSAAx2", "MSAAx4", "MSAAx8", "SMAAx2", "SMAAx4", "SMAAx8"};
+  int anti_aliasing_index = 0;
+  for (std::size_t i = 0; i < anti_aliasing_options.size(); ++i) {
+    if (config.anti_aliasing == anti_aliasing_options[i])
+      anti_aliasing_index = static_cast<int>(i);
+  }
   std::array<char, 31> netplay_nickname{};
   std::array<char, 256> netplay_address{};
   std::snprintf(netplay_nickname.data(), netplay_nickname.size(), "%s",
@@ -954,6 +961,37 @@ int main(int argc, char** argv)
         std::lock_guard lock(dialog.mutex);
         dialog.error = std::move(error);
       }
+    }
+    ImGui::Spacing();
+    ImGui::TextUnformatted("Anti-aliasing");
+    ImGui::SetNextItemWidth(260 * scale);
+    if (ImGui::BeginCombo("##anti_aliasing",
+                          anti_aliasing_options[anti_aliasing_index]))
+    {
+      for (int i = 0;
+           i < static_cast<int>(anti_aliasing_options.size()); ++i)
+      {
+        const bool selected = anti_aliasing_index == i;
+        if (ImGui::Selectable(anti_aliasing_options[i], selected))
+        {
+          const std::string previous = config.anti_aliasing;
+          config.anti_aliasing = anti_aliasing_options[i];
+          config.show_fps_in_title = show_fps_in_title;
+          config.controller = selected_controller;
+          std::string error;
+          if (moderngekko::frontend::SaveConfig(user_directory, config, &error))
+            anti_aliasing_index = i;
+          else
+          {
+            config.anti_aliasing = previous;
+            std::lock_guard lock(dialog.mutex);
+            dialog.error = std::move(error);
+          }
+        }
+        if (selected)
+          ImGui::SetItemDefaultFocus();
+      }
+      ImGui::EndCombo();
     }
     ImGui::Spacing();
     bool graphics_mods = config.graphics_mods;
