@@ -478,7 +478,14 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
     set(ENABLE_HWDB OFF CACHE BOOL "" FORCE)
     set(ENABLE_EVDEV OFF CACHE BOOL "" FORCE)
     set(ENABLE_WAYLAND ON CACHE BOOL "" FORCE)
-    set(ENABLE_EGL OFF CACHE BOOL "" FORCE)
+    # The vendored fork's Linux OpenGL interface is EGL (X11 uses EGLX11);
+    # without EGL support, GLContext::Create() returns null and the OpenGL
+    # backend fails to initialize.  Windows uses WGL and macOS uses AGL.
+    if(UNIX AND NOT APPLE)
+        set(ENABLE_EGL ON CACHE BOOL "" FORCE)
+    else()
+        set(ENABLE_EGL OFF CACHE BOOL "" FORCE)
+    endif()
     set(USE_SYSTEM_SDL3 OFF CACHE BOOL "" FORCE)
     # ENET detection in the fork switched to pkg-config; a build tree
     # configured before that change has ENET_TYPE=Bundled cached and would
