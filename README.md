@@ -23,9 +23,13 @@ Windows, `~/.local/share/ColorsRecomp` on Linux):
 
 | Path | Contents |
 | --- | --- |
-| `Mods/` | Graphics mods (Dolphin graphics mod JSON files, searched recursively) |
-| `Load/Textures/SNCE8P/` | Custom/HD textures for Sonic Colors |
-| `Load/DynamicInputTextures/SNCE8P/` | Dolphin dynamic input texture packs (button prompts) |
+| `Load/GraphicMods/` | Graphics mods (Dolphin graphics mod JSON files, searched recursively) |
+| `Load/Textures/` | Custom/HD textures for Sonic Colors (searched recursively) |
+| `Load/DynamicInputTextures/` | Dolphin dynamic input texture packs (button prompts, searched recursively) |
+
+The game-ID subfolder (`Load/Textures/SNCE8P/`, `Load/GraphicMods/SNCE8P/`,
+`Load/DynamicInputTextures/SNCE8P/`) is optional: assets can be placed directly
+in the directories above, and the legacy subfolder layout still loads.
 
 Dynamic input textures are expanded at boot into `Load/Textures/<generated
 folder name>/`, so the same `custom_textures` switch controls both.
