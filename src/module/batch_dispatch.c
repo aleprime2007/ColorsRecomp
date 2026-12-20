@@ -56,6 +56,8 @@
 // real name for the override below.
 #undef staticrecomp_get_module
 
+#include "cpk_hle.h"
+
 #include <stdbool.h>
 #include <stdlib.h>
 
@@ -145,12 +147,21 @@ static void colors_instruction_fallback(CPUState* cpu, u32 raw, u32 cia)
 
 static bool colors_host_call(CPUState* cpu, u32 address)
 {
-  const bool handled = g_saved_hooks.host_call(cpu, address);
+  if (colors_cpk_hle_handle(cpu, address))
+  {
+    // The handler owns the resulting pc (normally the caller's LR, or a
+    // deferred callback trampoline).
+    g_batch_slow = 1;
+    return true;
+  }
+  if (g_saved_hooks.host_call && g_saved_hooks.host_call(cpu, address))
+  {
+    g_batch_slow = 1;
+    return true;
+  }
   // An unhandled lookup is not a boundary: dolrecomp_call probes this for
   // every block.  Only an actual HLE call can perturb chassis-visible state.
-  if (handled)
-    g_batch_slow = 1;
-  return handled;
+  return false;
 }
 
 static void colors_hooks_install(CPUState* cpu)
@@ -162,18 +173,22 @@ static void colors_hooks_install(CPUState* cpu)
   g_saved_hooks.instruction_fallback = cpu->instruction_fallback;
   g_saved_hooks.host_call = cpu->host_call;
 
-  if (cpu->external_read)
-    cpu->external_read = colors_external_read;
-  if (cpu->external_write)
-    cpu->external_write = colors_external_write;
-  if (cpu->external_read32)
-    cpu->external_read32 = colors_external_read32;
-  if (cpu->external_write32)
-    cpu->external_write32 = colors_external_write32;
-  if (cpu->instruction_fallback)
-    cpu->instruction_fallback = colors_instruction_fallback;
-  if (cpu->host_call)
-    cpu->host_call = colors_host_call;
+  if (g_batch_enabled)
+  {
+    if (cpu->external_read)
+      cpu->external_read = colors_external_read;
+    if (cpu->external_write)
+      cpu->external_write = colors_external_write;
+    if (cpu->external_read32)
+      cpu->external_read32 = colors_external_read32;
+    if (cpu->external_write32)
+      cpu->external_write32 = colors_external_write32;
+    if (cpu->instruction_fallback)
+      cpu->instruction_fallback = colors_instruction_fallback;
+  }
+  // CPK HLE must work even when batching is disabled or the chassis does not
+  // install a host_call hook of its own.
+  cpu->host_call = colors_host_call;
 }
 
 static void colors_hooks_restore(CPUState* cpu)
@@ -192,8 +207,15 @@ static void colors_hooks_restore(CPUState* cpu)
 
 static int colors_batched_dispatch(CPUState* ctx, u32 address)
 {
-  if (!g_batch_enabled || !g_template_dispatch)
-    return g_template_dispatch ? g_template_dispatch(ctx, address) : 0;
+  if (!g_template_dispatch)
+    return 0;
+  if (!g_batch_enabled)
+  {
+    colors_hooks_install(ctx);
+    const int ran = g_template_dispatch(ctx, address);
+    colors_hooks_restore(ctx);
+    return ran;
+  }
 
   const s64 start = ctx->downcount;
   u32 pc = address;
@@ -320,8 +342,7 @@ COLORS_MODULE_EXPORT const StaticRecompModuleDesc* staticrecomp_get_module(void)
     const StaticRecompModuleDesc* base = colors_template_get_module();
     s_desc = *base;
     colors_batch_init(base);
-    if (g_batch_enabled)
-      s_desc.dispatch = colors_batched_dispatch;
+    s_desc.dispatch = colors_batched_dispatch;
     s_initialised = 1;
   }
   return &s_desc;

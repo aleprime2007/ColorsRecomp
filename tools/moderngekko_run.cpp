@@ -296,6 +296,15 @@ int RunMain(int argc, char **argv) {
   }
   std::cout << "game root: " << config.game_root.string() << "\nuser directory: "
             << config.user_directory.string() << '\n';
+  {
+    std::error_code ec;
+    std::filesystem::path absolute_game_root =
+        std::filesystem::absolute(config.game_root, ec);
+    if (ec)
+      absolute_game_root = config.game_root;
+    const std::string game_root_env = absolute_game_root.string();
+    SetEnvironment("COLORS_GAME_ROOT", game_root_env.c_str());
+  }
 
   auto frontend_config =
       moderngekko::frontend::LoadConfig(config.user_directory, true);

@@ -7,13 +7,16 @@ project(colors_module_wrapper C)
 # The vendored ModernGekko module template owns the StaticRecomp ABI, the
 # chunk tables and the GXRuntime CPU objects; duplicating that glue here would
 # let the ABI drift.  Instead this wrapper adds the template as a subproject
-# and injects one small source file that batches several guest blocks per
-# chassis dispatch.  The template's own export is renamed so the override can
-# provide the real staticrecomp_get_module.
+# and injects two small sources: batch_dispatch.c batches several guest
+# blocks per chassis dispatch, and cpk_hle.c implements the game's CRI CPK
+# file-reading calls through the CPUState host-call hook.  The template's own
+# export is renamed so the override can provide the real
+# staticrecomp_get_module.
 #
 # The top-level build passes:
 #   COLORS_TEMPLATE_DIR   vendored module-template directory
 #   COLORS_BATCH_SOURCE   batched-dispatch override source
+#   COLORS_HLE_SOURCE     game-specific HLE source (CPK reader)
 #   COLORS_MODULE_TARGET  expected module target (g<game id>_recomp)
 # plus the template's usual GAME_ID/GENERATED_DIR/GXRUNTIME_DIR/... settings.
 # ---------------------------------------------------------------------------
@@ -22,6 +25,8 @@ set(COLORS_TEMPLATE_DIR "" CACHE PATH
     "Vendored ModernGekko module template directory")
 set(COLORS_BATCH_SOURCE "" CACHE FILEPATH
     "Batched-dispatch override source")
+set(COLORS_HLE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/cpk_hle.c" CACHE FILEPATH
+    "Game-specific HLE source (CRI CPK file reading)")
 set(COLORS_MODULE_TARGET "" CACHE STRING
     "Name of the module target to extend")
 
@@ -55,7 +60,13 @@ set_target_properties("${COLORS_MODULE_TARGET}" PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 
-target_sources("${COLORS_MODULE_TARGET}" PRIVATE "${COLORS_BATCH_SOURCE}")
+# Keep the wrapper sources out of the generated-chunk unity batches so a
+# change to the HLE layer does not force unrelated chunk files to be rebuilt.
+set_source_files_properties("${COLORS_BATCH_SOURCE}" "${COLORS_HLE_SOURCE}"
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
+target_sources("${COLORS_MODULE_TARGET}" PRIVATE
+    "${COLORS_BATCH_SOURCE}" "${COLORS_HLE_SOURCE}")
 
 # Rename the template's export across the target; batch_dispatch.c #undefs the
 # macro at its top and defines the real, batching staticrecomp_get_module.

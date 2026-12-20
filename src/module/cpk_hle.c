@@ -1,0 +1,1953 @@
+// ColorsRecomp: high-level emulation of the CRI FS binder/loader path.
+//
+// The game's statically recompiled CRI middleware reads its single CPK
+// archive through a small surface of the CRI FS API.  Those calls are
+// intercepted at the module host-call boundary and backed by this native
+// reader: UTF tables are parsed from the CPK header/TOC, CRILAYLA entries are
+// decompressed into a host buffer and copied into the guest buffer, and the
+// game-visible binder/loader handles are tracked here.  The rest of the
+// recompiled game (archive parsing, audio, scripting) continues unchanged.
+
+#include "cpk_hle.h"
+
+#include <ctype.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#define CPK_FSEEK(f, off) _fseeki64((f), (__int64)(off), SEEK_SET)
+#define CPK_FSEEK_END(f) _fseeki64((f), 0, SEEK_END)
+#define CPK_FTELL(f) _ftelli64(f)
+#else
+#define CPK_FSEEK(f, off) fseeko((f), (off_t)(off), SEEK_SET)
+#define CPK_FSEEK_END(f) fseeko((f), 0, SEEK_END)
+#define CPK_FTELL(f) ftello(f)
+#endif
+
+static char* cpk_strdup(const char* s)
+{
+  if (!s)
+    return NULL;
+  const size_t n = strlen(s) + 1;
+  char* out = (char*)malloc(n);
+  if (out)
+    memcpy(out, s, n);
+  return out;
+}
+
+#define CPK_MAX_PATH 512
+#define CPK_MAX_HOST_PATH 1024
+#define CPK_MAX_ENTRIES 8192
+#define CPK_MAX_BINDERS 16
+#define CPK_MAX_BINDS 64
+#define CPK_MAX_LOADERS 256
+#define CPK_MAX_COLS 64
+#define CPK_MAX_RAW_ALLOC (512ull * 1024 * 1024)
+
+// CRI error / status values (see the CRI FS headers used by the game).
+#define CRI_OK 0
+#define CRI_ERR_PARAM (-2)
+#define CRI_ERR_NG (-1)
+
+#define CRI_BINDER_STATUS_ANALYZE 1
+#define CRI_BINDER_STATUS_COMPLETE 2
+#define CRI_BINDER_STATUS_ERROR 6
+
+#define CRI_LOADER_STATUS_STOP 0
+#define CRI_LOADER_STATUS_LOADING 1
+#define CRI_LOADER_STATUS_COMPLETE 2
+#define CRI_LOADER_STATUS_ERROR 3
+
+// ---------------------------------------------------------------------------
+// Small helpers.
+// ---------------------------------------------------------------------------
+
+static u32 cpk_read_be32(const u8* p)
+{
+  return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static u64 cpk_read_be64(const u8* p)
+{
+  return ((u64)cpk_read_be32(p) << 32) | (u64)cpk_read_be32(p + 4);
+}
+
+static u16 cpk_read_be16(const u8* p)
+{
+  return (u16)(((u16)p[0] << 8) | p[1]);
+}
+
+static u32 cpk_read_le32(const u8* p)
+{
+  return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static bool guest_read_byte(CPUState* cpu, u32 addr, u8* out)
+{
+  const u32 masked = addr & ~0x40000000u;
+  if (cpu->exram && masked >= 0x90000000u)
+  {
+    const u32 off = masked - 0x90000000u;
+    if (off < cpu->exram_size)
+    {
+      *out = cpu->exram[off];
+      return true;
+    }
+  }
+  if (cpu->ram && masked >= 0x80000000u)
+  {
+    const u32 off = masked - 0x80000000u;
+    if (off < cpu->ram_size)
+    {
+      *out = cpu->ram[off];
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool guest_write_byte(CPUState* cpu, u32 addr, u8 value)
+{
+  const u32 masked = addr & ~0x40000000u;
+  if (cpu->exram && masked >= 0x90000000u)
+  {
+    const u32 off = masked - 0x90000000u;
+    if (off < cpu->exram_size)
+    {
+      cpu->exram[off] = value;
+      return true;
+    }
+  }
+  if (cpu->ram && masked >= 0x80000000u)
+  {
+    const u32 off = masked - 0x80000000u;
+    if (off < cpu->ram_size)
+    {
+      cpu->ram[off] = value;
+      return true;
+    }
+  }
+  return false;
+}
+
+static u32 guest_read32(CPUState* cpu, u32 addr)
+{
+  u8 b[4];
+  for (int i = 0; i < 4; ++i)
+  {
+    if (!guest_read_byte(cpu, addr + (u32)i, &b[i]))
+      return 0;
+  }
+  return cpk_read_be32(b);
+}
+
+static bool guest_write32(CPUState* cpu, u32 addr, u32 value)
+{
+  for (int i = 0; i < 4; ++i)
+  {
+    if (!guest_write_byte(cpu, addr + (u32)i, (u8)(value >> (24 - 8 * i))))
+      return false;
+  }
+  return true;
+}
+
+static bool guest_write64(CPUState* cpu, u32 addr, u64 value)
+{
+  if (!guest_write32(cpu, addr, (u32)(value >> 32)))
+    return false;
+  return guest_write32(cpu, addr + 4, (u32)value);
+}
+
+static bool guest_write_bytes(CPUState* cpu, u32 addr, const u8* src, size_t len)
+{
+  size_t done = 0;
+  while (done < len)
+  {
+    if ((u64)addr + done > 0xFFFFFFFFull)
+      return false;
+    const u32 cur = addr + (u32)done;
+    const u32 masked = cur & ~0x40000000u;
+    u8* base = NULL;
+    u64 off = 0;
+    u64 avail = 0;
+    if (cpu->exram && masked >= 0x90000000u && (u64)(masked - 0x90000000u) < cpu->exram_size)
+    {
+      base = cpu->exram;
+      off = (u64)(masked - 0x90000000u);
+      avail = (u64)cpu->exram_size - off;
+    }
+    else if (cpu->ram && masked >= 0x80000000u && (u64)(masked - 0x80000000u) < cpu->ram_size)
+    {
+      base = cpu->ram;
+      off = (u64)(masked - 0x80000000u);
+      avail = (u64)cpu->ram_size - off;
+    }
+    else
+    {
+      // Fall back to byte writes so external hooks still get a chance.
+      for (size_t i = done; i < len; ++i)
+      {
+        if (!guest_write_byte(cpu, addr + (u32)i, src[i]))
+          return false;
+      }
+      return true;
+    }
+    size_t take = len - done;
+    if ((u64)take > avail)
+      take = (size_t)avail;
+    memcpy(base + off, src + done, take);
+    done += take;
+  }
+  return true;
+}
+
+static bool guest_read_string(CPUState* cpu, u32 addr, char* out, size_t cap)
+{
+  if (!out || cap == 0)
+    return false;
+  out[0] = 0;
+  if (!addr)
+    return false;
+  size_t i = 0;
+  while (i + 1 < cap)
+  {
+    u8 c = 0;
+    if (!guest_read_byte(cpu, addr + (u32)i, &c))
+      break;
+    if (c == 0)
+      break;
+    out[i++] = (char)c;
+  }
+  out[i] = 0;
+  return i > 0;
+}
+
+static void normalize_path(const char* in, char* out, size_t cap, bool lower)
+{
+  if (!out || cap == 0)
+    return;
+  size_t j = 0;
+  const char* p = in ? in : "";
+  while (*p)
+  {
+    while (*p == '/' || *p == '\\')
+      ++p;
+    if (!*p)
+      break;
+    const char* seg = p;
+    while (*p && *p != '/' && *p != '\\')
+      ++p;
+    const size_t len = (size_t)(p - seg);
+    if (len == 1 && seg[0] == '.')
+      continue;
+    if (j && j + 1 < cap)
+      out[j++] = '/';
+    for (size_t i = 0; i < len && j + 1 < cap; ++i)
+    {
+      char c = seg[i];
+      if (lower && c >= 'A' && c <= 'Z')
+        c = (char)(c - 'A' + 'a');
+      out[j++] = c;
+    }
+  }
+  out[j] = 0;
+}
+
+static bool host_file_exists(const char* path)
+{
+  if (!path || !*path)
+    return false;
+  FILE* f = fopen(path, "rb");
+  if (!f)
+    return false;
+  fclose(f);
+  return true;
+}
+
+static bool host_file_size(const char* path, u64* size)
+{
+  FILE* f = fopen(path, "rb");
+  if (!f)
+    return false;
+  bool ok = false;
+  if (CPK_FSEEK_END(f) == 0)
+  {
+    const long long end = (long long)CPK_FTELL(f);
+    if (end >= 0)
+    {
+      *size = (u64)end;
+      ok = true;
+    }
+  }
+  fclose(f);
+  return ok;
+}
+
+static const char* hle_game_root(void)
+{
+  static char root[CPK_MAX_HOST_PATH];
+  static bool initialized = false;
+  if (!initialized)
+  {
+    const char* env = getenv("COLORS_GAME_ROOT");
+    if (!env || !*env)
+      env = "game";
+    snprintf(root, sizeof(root), "%s", env);
+    size_t n = strlen(root);
+    while (n > 1 && (root[n - 1] == '/' || root[n - 1] == '\\'))
+      root[--n] = 0;
+    initialized = true;
+  }
+  return root;
+}
+
+static bool resolve_host_path(const char* relative, char* out, size_t cap)
+{
+  if (!relative || !*relative || !out || cap == 0)
+    return false;
+
+  // An already-absolute path is used as-is.
+  if (relative[0] == '/' ||
+      (((relative[0] >= 'A' && relative[0] <= 'Z') ||
+        (relative[0] >= 'a' && relative[0] <= 'z')) &&
+       relative[1] == ':'))
+  {
+    if (host_file_exists(relative))
+    {
+      snprintf(out, cap, "%s", relative);
+      return true;
+    }
+    return false;
+  }
+
+  char rel[CPK_MAX_PATH];
+  normalize_path(relative, rel, sizeof(rel), false);
+  if (!rel[0])
+    return false;
+
+  char candidates[4][CPK_MAX_HOST_PATH];
+  const char* root = hle_game_root();
+  snprintf(candidates[0], sizeof(candidates[0]), "%s", rel);
+  snprintf(candidates[1], sizeof(candidates[1]), "%s/files/%s", root, rel);
+  snprintf(candidates[2], sizeof(candidates[2]), "%s/%s", root, rel);
+  snprintf(candidates[3], sizeof(candidates[3]), "%s/files/sonic2010/%s", root, rel);
+
+  for (size_t i = 0; i < 4; ++i)
+  {
+    if (!candidates[i][0])
+      continue;
+    if (host_file_exists(candidates[i]))
+    {
+      snprintf(out, cap, "%s", candidates[i]);
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// UTF table reader (CRI's "@UTF" row table).
+// ---------------------------------------------------------------------------
+
+typedef struct
+{
+  const u8* data;
+  u32 len;
+  u32 base;
+  u32 rows_off;
+  u32 str_off;
+  u32 data_off;
+  u16 ncols;
+  u16 row_len;
+  u32 nrows;
+  struct
+  {
+    char name[64];
+    u8 storage;
+    u8 type;
+    u32 row_off;
+    bool valid;
+  } cols[CPK_MAX_COLS];
+  u32 parsed_cols;
+} UtfTable;
+
+static u32 utf_type_size(u8 type)
+{
+  switch (type)
+  {
+  case 0:
+  case 1:
+    return 1;
+  case 2:
+  case 3:
+    return 2;
+  case 4:
+  case 5:
+  case 8:
+  case 10:
+    return 4;
+  case 6:
+  case 7:
+  case 9:
+  case 11:
+    return 8;
+  default:
+    return 0;
+  }
+}
+
+static bool utf_string_at(const UtfTable* t, u32 off, char* out, size_t cap)
+{
+  if (!out || cap == 0)
+    return false;
+  out[0] = 0;
+  if (!t || !t->data)
+    return false;
+  const u64 start64 = (u64)t->base + t->str_off + off;
+  if (start64 >= t->len)
+    return false;
+  const u32 start = (u32)start64;
+  size_t i = 0;
+  while (start + i < t->len && i + 1 < cap)
+  {
+    const u8 c = t->data[start + i];
+    if (c == 0)
+      break;
+    out[i++] = (char)c;
+  }
+  out[i] = 0;
+  return true;
+}
+
+static bool utf_init(UtfTable* t, const u8* data, u32 len)
+{
+  memset(t, 0, sizeof(*t));
+  if (!data || len < 8 + 24)
+    return false;
+  if (memcmp(data, "@UTF", 4) != 0)
+    return false;
+  const u32 size = cpk_read_be32(data + 4);
+  if ((u64)size + 8 > len)
+    return false;
+  t->data = data;
+  t->len = len;
+  t->base = 8;
+  const u32 p = t->base;
+  t->rows_off = cpk_read_be32(data + p + 0);
+  t->str_off = cpk_read_be32(data + p + 4);
+  t->data_off = cpk_read_be32(data + p + 8);
+  const u32 name_off = cpk_read_be32(data + p + 12);
+  t->ncols = cpk_read_be16(data + p + 16);
+  t->row_len = cpk_read_be16(data + p + 18);
+  t->nrows = cpk_read_be32(data + p + 20);
+  (void)name_off;
+  if (t->ncols > CPK_MAX_COLS)
+    return false;
+  if ((u64)t->base + t->rows_off + (u64)t->nrows * t->row_len > len)
+    return false;
+  if ((u64)t->base + t->str_off > len)
+    return false;
+
+  u32 cp = p + 24;
+  u32 row_off = 0;
+  for (u32 i = 0; i < t->ncols; ++i)
+  {
+    if ((u64)cp + 5 > len)
+      return false;
+    const u8 flags = data[cp];
+    const u32 col_name_off = cpk_read_be32(data + cp + 1);
+    cp += 5;
+    const u8 storage = flags & 0xF0u;
+    const u8 type = flags & 0x0Fu;
+    char name[64];
+    if (!utf_string_at(t, col_name_off, name, sizeof(name)))
+      name[0] = 0;
+    t->cols[i].storage = storage;
+    t->cols[i].type = type;
+    t->cols[i].valid = true;
+    t->cols[i].row_off = UINT32_MAX;
+    snprintf(t->cols[i].name, sizeof(t->cols[i].name), "%s", name);
+    if (storage == 0x50)
+    {
+      const u32 csz = utf_type_size(type);
+      t->cols[i].row_off = row_off;
+      row_off += csz;
+    }
+    else if (storage == 0x30 || storage == 0x70)
+    {
+      // Constant-stored column: the value sits inline in the schema.
+      const u32 csz = utf_type_size(type);
+      if ((u64)cp + csz > len)
+        return false;
+      cp += csz;
+    }
+    t->parsed_cols = i + 1;
+  }
+  return row_off <= t->row_len;
+}
+
+static int utf_col(const UtfTable* t, const char* name)
+{
+  for (u32 i = 0; i < t->parsed_cols; ++i)
+  {
+    if (t->cols[i].valid && strcmp(t->cols[i].name, name) == 0)
+      return (int)i;
+  }
+  return -1;
+}
+
+static bool utf_cell(const UtfTable* t, u32 row, int col, u32* addr)
+{
+  if (col < 0 || row >= t->nrows)
+    return false;
+  const u32 rowoff = t->cols[col].row_off;
+  if (rowoff == UINT32_MAX)
+    return false;
+  const u64 a = (u64)t->base + t->rows_off + (u64)row * t->row_len + rowoff;
+  const u32 sz = utf_type_size(t->cols[col].type);
+  if (a + sz > t->len)
+    return false;
+  *addr = (u32)a;
+  return true;
+}
+
+static u64 utf_get_u64(const UtfTable* t, u32 row, int col)
+{
+  u32 a = 0;
+  if (!utf_cell(t, row, col, &a))
+    return 0;
+  switch (t->cols[col].type)
+  {
+  case 0:
+  case 1:
+    return t->data[a];
+  case 2:
+  case 3:
+    return cpk_read_be16(t->data + a);
+  case 4:
+  case 5:
+    return cpk_read_be32(t->data + a);
+  case 6:
+  case 7:
+    return cpk_read_be64(t->data + a);
+  default:
+    return 0;
+  }
+}
+
+static bool utf_get_string(const UtfTable* t, u32 row, int col, char* out, size_t cap)
+{
+  if (!out || cap == 0)
+    return false;
+  out[0] = 0;
+  if (col < 0 || t->cols[col].type != 10)
+    return false;
+  u32 a = 0;
+  if (!utf_cell(t, row, col, &a))
+    return false;
+  const u32 off = cpk_read_be32(t->data + a);
+  return utf_string_at(t, off, out, cap);
+}
+
+static bool read_utf_table_file(FILE* f, u64 offset, u8** out_buf, u32* out_len)
+{
+  if (!f || !out_buf || !out_len)
+    return false;
+  if (CPK_FSEEK(f, offset) != 0)
+    return false;
+  u8 hdr[8];
+  if (fread(hdr, 1, 8, f) != 8)
+    return false;
+  if (memcmp(hdr, "@UTF", 4) != 0)
+    return false;
+  const u32 size = cpk_read_be32(hdr + 4);
+  if (size < 24 || size > (64u << 20))
+    return false;
+  u8* buf = (u8*)malloc((size_t)size + 8);
+  if (!buf)
+    return false;
+  memcpy(buf, hdr, 8);
+  if (fread(buf + 8, 1, size, f) != size)
+  {
+    free(buf);
+    return false;
+  }
+  *out_buf = buf;
+  *out_len = size + 8;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// CPK archive parsing.
+// ---------------------------------------------------------------------------
+
+typedef struct
+{
+  char* path; // normalized lowercase lookup key
+  u64 file_size;
+  u64 extract_size;
+  u64 file_offset; // raw TOC value
+  u64 actual_offset; // raw + archive bias
+  u32 id;
+} cpk_entry_t;
+
+typedef struct
+{
+  char host_path[CPK_MAX_HOST_PATH];
+  FILE* fp;
+  u64 host_size;
+  u64 bias;
+  cpk_entry_t* entries;
+  u32 count;
+  u32 cap;
+} cpk_archive_t;
+
+static void cpk_archive_free(cpk_archive_t* cpk)
+{
+  if (!cpk)
+    return;
+  if (cpk->fp)
+    fclose(cpk->fp);
+  if (cpk->entries)
+  {
+    for (u32 i = 0; i < cpk->count; ++i)
+      free(cpk->entries[i].path);
+    free(cpk->entries);
+  }
+  free(cpk);
+}
+
+static bool cpk_add_entry(cpk_archive_t* cpk, const cpk_entry_t* e)
+{
+  if (cpk->count >= CPK_MAX_ENTRIES)
+    return true; // keep going; this title has 3180 rows
+  if (cpk->count == cpk->cap)
+  {
+    u32 ncap = cpk->cap ? cpk->cap * 2 : 512;
+    if (ncap > CPK_MAX_ENTRIES)
+      ncap = CPK_MAX_ENTRIES;
+    cpk_entry_t* ne = (cpk_entry_t*)realloc(cpk->entries, (size_t)ncap * sizeof(*ne));
+    if (!ne)
+      return false;
+    cpk->entries = ne;
+    cpk->cap = ncap;
+  }
+  cpk->entries[cpk->count++] = *e;
+  return true;
+}
+
+static cpk_archive_t* cpk_archive_open(const char* host_path)
+{
+  FILE* f = fopen(host_path, "rb");
+  if (!f)
+    return NULL;
+
+  cpk_archive_t* cpk = (cpk_archive_t*)calloc(1, sizeof(*cpk));
+  if (!cpk)
+  {
+    fclose(f);
+    return NULL;
+  }
+  cpk->fp = f;
+  snprintf(cpk->host_path, sizeof(cpk->host_path), "%s", host_path);
+
+  // Validate the outer "CPK " header and get the host file size.
+  u8 magic[16];
+  if (CPK_FSEEK(f, 0) != 0 || fread(magic, 1, 16, f) != 16 || memcmp(magic, "CPK ", 4) != 0)
+  {
+    cpk_archive_free(cpk);
+    return NULL;
+  }
+  if (!host_file_size(host_path, &cpk->host_size))
+  {
+    cpk_archive_free(cpk);
+    return NULL;
+  }
+
+  u8* hbuf = NULL;
+  u32 hlen = 0;
+  if (!read_utf_table_file(f, 0x10, &hbuf, &hlen))
+  {
+    cpk_archive_free(cpk);
+    return NULL;
+  }
+  UtfTable h;
+  if (!utf_init(&h, hbuf, hlen))
+  {
+    free(hbuf);
+    cpk_archive_free(cpk);
+    return NULL;
+  }
+  const int c_content = utf_col(&h, "ContentOffset");
+  const int c_toc = utf_col(&h, "TocOffset");
+  if (c_content < 0 || c_toc < 0)
+  {
+    free(hbuf);
+    cpk_archive_free(cpk);
+    return NULL;
+  }
+  const u64 content_offset = utf_get_u64(&h, 0, c_content);
+  const u64 toc_offset = utf_get_u64(&h, 0, c_toc);
+  free(hbuf);
+
+  if (toc_offset >= cpk->host_size)
+  {
+    cpk_archive_free(cpk);
+    return NULL;
+  }
+
+  // TOC is preceded by a 16-byte "TOC " chunk header in normal CPK files.
+  u64 table_off = toc_offset;
+  u8 toc_hdr[16];
+  if (CPK_FSEEK(f, toc_offset) == 0 && fread(toc_hdr, 1, 16, f) == 16 &&
+      memcmp(toc_hdr, "@UTF", 4) != 0)
+    table_off = toc_offset + 16;
+
+  u8* tbuf = NULL;
+  u32 tlen = 0;
+  if (!read_utf_table_file(f, table_off, &tbuf, &tlen))
+  {
+    cpk_archive_free(cpk);
+    return NULL;
+  }
+  UtfTable toc;
+  if (!utf_init(&toc, tbuf, tlen))
+  {
+    free(tbuf);
+    cpk_archive_free(cpk);
+    return NULL;
+  }
+  const int c_dir = utf_col(&toc, "DirName");
+  const int c_name = utf_col(&toc, "FileName");
+  const int c_fsize = utf_col(&toc, "FileSize");
+  const int c_esize = utf_col(&toc, "ExtractSize");
+  const int c_offset = utf_col(&toc, "FileOffset");
+  const int c_id = utf_col(&toc, "ID");
+  if (c_name < 0 || c_fsize < 0 || c_esize < 0 || c_offset < 0)
+  {
+    free(tbuf);
+    cpk_archive_free(cpk);
+    return NULL;
+  }
+
+  u64 min_off = UINT64_MAX;
+  for (u32 r = 0; r < toc.nrows; ++r)
+  {
+    char dir[CPK_MAX_PATH];
+    char name[CPK_MAX_PATH];
+    dir[0] = 0;
+    name[0] = 0;
+    if (c_dir >= 0)
+      utf_get_string(&toc, r, c_dir, dir, sizeof(dir));
+    utf_get_string(&toc, r, c_name, name, sizeof(name));
+    if (!name[0])
+      continue;
+
+    char combined[CPK_MAX_PATH * 2];
+    if (dir[0])
+      snprintf(combined, sizeof(combined), "%s/%s", dir, name);
+    else
+      snprintf(combined, sizeof(combined), "%s", name);
+    char norm[CPK_MAX_PATH];
+    normalize_path(combined, norm, sizeof(norm), true);
+    if (!norm[0])
+      continue;
+
+    cpk_entry_t e;
+    memset(&e, 0, sizeof(e));
+    e.path = cpk_strdup(norm);
+    if (!e.path)
+    {
+      free(tbuf);
+      cpk_archive_free(cpk);
+      return NULL;
+    }
+    e.file_size = utf_get_u64(&toc, r, c_fsize);
+    e.extract_size = utf_get_u64(&toc, r, c_esize);
+    e.file_offset = utf_get_u64(&toc, r, c_offset);
+    e.id = c_id >= 0 ? (u32)utf_get_u64(&toc, r, c_id) : 0;
+    if (e.file_offset < min_off)
+      min_off = e.file_offset;
+    if (!cpk_add_entry(cpk, &e))
+    {
+      free(e.path);
+      free(tbuf);
+      cpk_archive_free(cpk);
+      return NULL;
+    }
+  }
+  free(tbuf);
+
+  // This archive format stores TOC file offsets relative to a base that is
+  // the distance between ContentOffset and the first file offset (0x800 for
+  // the Sonic Colors CPK).
+  cpk->bias = 0;
+  if (min_off != UINT64_MAX && content_offset >= min_off)
+    cpk->bias = content_offset - min_off;
+  for (u32 i = 0; i < cpk->count; ++i)
+    cpk->entries[i].actual_offset = cpk->entries[i].file_offset + cpk->bias;
+  return cpk;
+}
+
+static cpk_entry_t* cpk_find_entry(cpk_archive_t* cpk, const char* path)
+{
+  if (!cpk || !path)
+    return NULL;
+  char q[CPK_MAX_PATH];
+  normalize_path(path, q, sizeof(q), true);
+  if (!q[0])
+    return NULL;
+  for (u32 i = 0; i < cpk->count; ++i)
+  {
+    if (strcmp(cpk->entries[i].path, q) == 0)
+      return &cpk->entries[i];
+  }
+  if (strncmp(q, "files/", 6) == 0)
+  {
+    const char* q2 = q + 6;
+    for (u32 i = 0; i < cpk->count; ++i)
+    {
+      if (strcmp(cpk->entries[i].path, q2) == 0)
+        return &cpk->entries[i];
+    }
+  }
+  return NULL;
+}
+
+// ---------------------------------------------------------------------------
+// CRILAYLA decompressor.
+// ---------------------------------------------------------------------------
+
+typedef struct
+{
+  const u8* src;
+  size_t len;
+  s64 input_offset;
+  u32 bit_pool;
+  int bits_left;
+  bool error;
+} CriBits;
+
+static u32 cri_get_bits(CriBits* b, int n)
+{
+  u32 out = 0;
+  int produced = 0;
+  while (produced < n)
+  {
+    if (b->bits_left == 0)
+    {
+      if (b->error || b->input_offset < 0 || (u64)b->input_offset >= b->len)
+      {
+        b->error = true;
+        return 0;
+      }
+      b->bit_pool = b->src[b->input_offset];
+      --b->input_offset;
+      b->bits_left = 8;
+    }
+    int take = b->bits_left < (n - produced) ? b->bits_left : (n - produced);
+    out = (out << take) | ((b->bit_pool >> (b->bits_left - take)) & ((1u << take) - 1u));
+    b->bits_left -= take;
+    produced += take;
+  }
+  return out;
+}
+
+static u8* crilayla_decompress(const u8* src, size_t src_len, u64 expected_out, u64* out_len)
+{
+  if (!src || src_len < 16 + 0x100)
+    return NULL;
+  const u32 compressed_uncomp = cpk_read_le32(src + 8);
+  const u32 header_offset = cpk_read_le32(src + 12);
+  const u64 uncompressed_size = (u64)compressed_uncomp;
+  const u64 total = uncompressed_size + 0x100;
+  if (total > CPK_MAX_RAW_ALLOC)
+    return NULL;
+  if ((u64)header_offset + 0x10 + 0x100 > src_len)
+    return NULL;
+  if (expected_out && total != expected_out)
+  {
+    // The stored size should equal ExtractSize; refuse a malformed archive.
+    return NULL;
+  }
+
+  u8* result = (u8*)malloc((size_t)total);
+  if (!result)
+    return NULL;
+  memcpy(result, src + header_offset + 0x10, 0x100);
+
+  CriBits bits;
+  bits.src = src;
+  bits.len = src_len;
+  bits.input_offset = (s64)src_len - 0x100 - 1;
+  bits.bit_pool = 0;
+  bits.bits_left = 0;
+  bits.error = false;
+
+  static const int vle_lens[4] = {2, 3, 5, 8};
+  const u64 output_end = total - 1;
+  u64 bytes_output = 0;
+
+  while (bytes_output < uncompressed_size)
+  {
+    if (cri_get_bits(&bits, 1))
+    {
+      if (bits.error)
+        break;
+      const u32 extra = cri_get_bits(&bits, 13);
+      const u64 dest = output_end - bytes_output;
+      u64 backref = dest + (u64)extra + 3;
+      u64 backref_length = 3;
+      int level = 0;
+      for (; level < 4; ++level)
+      {
+        const u32 v = cri_get_bits(&bits, vle_lens[level]);
+        backref_length += v;
+        if (v != ((1u << vle_lens[level]) - 1u))
+          break;
+      }
+      if (level == 4)
+      {
+        for (;;)
+        {
+          const u32 v = cri_get_bits(&bits, 8);
+          backref_length += v;
+          if (v != 255)
+            break;
+        }
+      }
+      if (bits.error || dest >= total || backref >= total)
+      {
+        bits.error = true;
+        break;
+      }
+      u64 src_idx = backref;
+      u64 dst_idx = dest;
+      for (u64 k = 0; k < backref_length && bytes_output < uncompressed_size; ++k)
+      {
+        if (src_idx >= total || dst_idx >= total)
+        {
+          bits.error = true;
+          break;
+        }
+        result[dst_idx] = result[src_idx];
+        ++bytes_output;
+        if (dst_idx == 0)
+        {
+          if (bytes_output < uncompressed_size)
+            bits.error = true;
+          break;
+        }
+        --dst_idx;
+        if (src_idx == 0)
+        {
+          if (bytes_output < uncompressed_size)
+            bits.error = true;
+          break;
+        }
+        --src_idx;
+      }
+      if (bits.error)
+        break;
+    }
+    else
+    {
+      const u32 byte = cri_get_bits(&bits, 8);
+      if (bits.error)
+        break;
+      result[output_end - bytes_output] = (u8)byte;
+      ++bytes_output;
+    }
+  }
+  if (bits.error || bytes_output != uncompressed_size)
+  {
+    free(result);
+    return NULL;
+  }
+  if (out_len)
+    *out_len = total;
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// HLE handle tables.
+// ---------------------------------------------------------------------------
+
+typedef struct
+{
+  bool used;
+  u32 handle;
+} binder_slot_t;
+
+enum
+{
+  BIND_KIND_FILE = 0,
+  BIND_KIND_CPK = 1,
+};
+
+typedef struct
+{
+  bool used;
+  u32 id;
+  u32 binder;
+  int kind;
+  u32 status;
+  char path_key[CPK_MAX_PATH]; // normalized lookup path
+  char host_path[CPK_MAX_HOST_PATH];
+  cpk_archive_t* archive;
+} bind_slot_t;
+
+typedef struct
+{
+  bool used;
+  u32 handle;
+  u32 status;
+  bool cancel;
+  u32 config;
+  u32 cb_fn;
+  u32 cb_arg;
+  bool cb_pending;
+  bool registered;
+  u32 reg_binder;
+  char reg_path[CPK_MAX_PATH];
+  u64 reg_size;
+} loader_slot_t;
+
+// A loader callback is a guest function pointer.  To invoke one without
+// recursing into the guest dispatcher from inside host_call, spin it up as a
+// normal guest dispatch and return to this in-range trampoline address when
+// the callback's `blr` retires.  The trampoline is intercepted by the host
+// hook only while a callback is active; it is an address in the recompiled
+// text that is never called by the game after initialization.
+#define CPK_CALLBACK_TRAMPOLINE 0x80553C5Cu
+#define CPK_CRI_UPDATE 0x805546D4u
+
+typedef struct
+{
+  bool active;
+  bool saved_valid;
+  bool skip_update_once;
+  u32 gpr[13];
+  u32 lr;
+  u32 ctr;
+  u32 cr;
+  u32 xer;
+  u32 msr;
+  u32 fpscr;
+  f64 fpr[32];
+  f64 ps1[32];
+} CallbackContext;
+
+static binder_slot_t g_binders[CPK_MAX_BINDERS];
+static bind_slot_t g_binds[CPK_MAX_BINDS];
+static loader_slot_t g_loaders[CPK_MAX_LOADERS];
+static u32 g_next_binder_handle = 0x4B000001u;
+static u32 g_next_bind_id = 1;
+static u32 g_next_loader_handle = 0x4C000001u;
+static CallbackContext g_cb;
+
+static binder_slot_t* find_binder(u32 handle)
+{
+  if (!handle)
+    return NULL;
+  for (size_t i = 0; i < CPK_MAX_BINDERS; ++i)
+  {
+    if (g_binders[i].used && g_binders[i].handle == handle)
+      return &g_binders[i];
+  }
+  return NULL;
+}
+
+static bind_slot_t* find_bind(u32 id)
+{
+  if (!id)
+    return NULL;
+  for (size_t i = 0; i < CPK_MAX_BINDS; ++i)
+  {
+    if (g_binds[i].used && g_binds[i].id == id)
+      return &g_binds[i];
+  }
+  return NULL;
+}
+
+static loader_slot_t* find_loader(u32 handle)
+{
+  if (!handle)
+    return NULL;
+  for (size_t i = 0; i < CPK_MAX_LOADERS; ++i)
+  {
+    if (g_loaders[i].used && g_loaders[i].handle == handle)
+      return &g_loaders[i];
+  }
+  return NULL;
+}
+
+static bind_slot_t* alloc_bind(void)
+{
+  for (size_t i = 0; i < CPK_MAX_BINDS; ++i)
+  {
+    if (!g_binds[i].used)
+    {
+      memset(&g_binds[i], 0, sizeof(g_binds[i]));
+      g_binds[i].used = true;
+      g_binds[i].id = g_next_bind_id++;
+      if (g_next_bind_id == 0)
+        g_next_bind_id = 1;
+      return &g_binds[i];
+    }
+  }
+  return NULL;
+}
+
+static void free_bind(bind_slot_t* b)
+{
+  if (!b)
+    return;
+  if (b->archive)
+    cpk_archive_free(b->archive);
+  memset(b, 0, sizeof(*b));
+}
+
+// ---------------------------------------------------------------------------
+// Guest-memory file loading.
+// ---------------------------------------------------------------------------
+
+typedef struct
+{
+  bind_slot_t* bind;
+  cpk_archive_t* archive;
+  cpk_entry_t* entry;
+  char host_path[CPK_MAX_HOST_PATH];
+  u64 size;
+} FileLocation;
+
+static bool locate_file(u32 binder, const char* path, FileLocation* loc)
+{
+  memset(loc, 0, sizeof(*loc));
+  if (!path || !*path)
+    return false;
+
+  char q[CPK_MAX_PATH];
+  normalize_path(path, q, sizeof(q), true);
+
+  // CPK binds attached to the requested binder, then any bound CPK.
+  for (int pass = 0; pass < 2; ++pass)
+  {
+    for (size_t i = 0; i < CPK_MAX_BINDS; ++i)
+    {
+      bind_slot_t* b = &g_binds[i];
+      if (!b->used || b->kind != BIND_KIND_CPK ||
+          b->status != CRI_BINDER_STATUS_COMPLETE || !b->archive)
+        continue;
+      if (pass == 0 && b->binder != binder)
+        continue;
+      cpk_entry_t* e = cpk_find_entry(b->archive, path);
+      if (!e)
+        continue;
+      loc->bind = b;
+      loc->archive = b->archive;
+      loc->entry = e;
+      loc->size = e->extract_size;
+      return true;
+    }
+  }
+
+  // Loose files bound to the requested binder (or any binder).
+  for (int pass = 0; pass < 2; ++pass)
+  {
+    for (size_t i = 0; i < CPK_MAX_BINDS; ++i)
+    {
+      bind_slot_t* b = &g_binds[i];
+      if (!b->used || b->kind != BIND_KIND_FILE ||
+          b->status != CRI_BINDER_STATUS_COMPLETE)
+        continue;
+      if (pass == 0 && b->binder != binder)
+        continue;
+      if (strcmp(b->path_key, q) != 0)
+        continue;
+      u64 sz = 0;
+      if (host_file_size(b->host_path, &sz))
+      {
+        loc->bind = b;
+        snprintf(loc->host_path, sizeof(loc->host_path), "%s", b->host_path);
+        loc->size = sz;
+        return true;
+      }
+    }
+  }
+
+  // Loose filesystem fallback (game/files/<path>, game/<path>, ...).
+  char host[CPK_MAX_HOST_PATH];
+  if (resolve_host_path(path, host, sizeof(host)))
+  {
+    u64 sz = 0;
+    if (host_file_size(host, &sz))
+    {
+      snprintf(loc->host_path, sizeof(loc->host_path), "%s", host);
+      loc->size = sz;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool load_stream_to_guest(CPUState* cpu, FILE* f, u64 host_offset, u64 req, u32 buffer)
+{
+  if (req == 0)
+    return true;
+  if (!cpu || !f || !buffer)
+    return false;
+  if (CPK_FSEEK(f, host_offset) != 0)
+    return false;
+  u8 chunk[65536];
+  u64 done = 0;
+  while (done < req)
+  {
+    size_t want = sizeof(chunk);
+    if ((u64)want > req - done)
+      want = (size_t)(req - done);
+    const size_t got = fread(chunk, 1, want, f);
+    if (got == 0)
+      return false;
+    if (!guest_write_bytes(cpu, buffer + (u32)done, chunk, got))
+      return false;
+    done += got;
+  }
+  return true;
+}
+
+static int load_loose_file(const char* host_path, u64 offset, u64 load_size, u64 buffer_size,
+                           CPUState* cpu, u32 buffer)
+{
+  FILE* f = fopen(host_path, "rb");
+  if (!f)
+    return CRI_ERR_NG;
+  u64 file_size = 0;
+  if (!host_file_size(host_path, &file_size))
+  {
+    fclose(f);
+    return CRI_ERR_NG;
+  }
+  u64 avail = file_size > offset ? file_size - offset : 0;
+  u64 req = load_size;
+  if (req == 0)
+    req = avail;
+  if (buffer_size && req > buffer_size)
+    req = buffer_size;
+  if (req > avail)
+    req = avail;
+  bool ok = load_stream_to_guest(cpu, f, offset, req, buffer);
+  fclose(f);
+  return ok ? CRI_OK : CRI_ERR_NG;
+}
+
+static int cpk_entry_load(cpk_archive_t* cpk, const cpk_entry_t* e, u64 offset, u64 load_size,
+                          u64 buffer_size, CPUState* cpu, u32 buffer)
+{
+  if (!cpk || !cpk->fp || !e)
+    return CRI_ERR_NG;
+  const u64 actual = e->actual_offset;
+  if (actual >= cpk->host_size)
+    return CRI_ERR_NG;
+
+  u64 avail = e->extract_size > offset ? e->extract_size - offset : 0;
+  u64 req = load_size;
+  if (req == 0)
+    req = avail;
+  if (buffer_size && req > buffer_size)
+    req = buffer_size;
+  if (req > avail)
+    req = avail;
+  if (req > 0 && !buffer)
+    return CRI_ERR_NG;
+
+  u8 magic[8];
+  const u64 file_size = e->file_size;
+  if (file_size < 8)
+    return CRI_ERR_NG;
+  if (CPK_FSEEK(cpk->fp, actual) != 0 || fread(magic, 1, 8, cpk->fp) != 8)
+    return CRI_ERR_NG;
+
+  if (memcmp(magic, "CRILAYLA", 8) == 0)
+  {
+    if (file_size > CPK_MAX_RAW_ALLOC)
+      return CRI_ERR_NG;
+    u8* raw = (u8*)malloc((size_t)file_size);
+    if (!raw)
+      return CRI_ERR_NG;
+    if (CPK_FSEEK(cpk->fp, actual) != 0 || fread(raw, 1, (size_t)file_size, cpk->fp) != file_size)
+    {
+      free(raw);
+      return CRI_ERR_NG;
+    }
+    u64 out_len = 0;
+    u8* decoded = crilayla_decompress(raw, (size_t)file_size, e->extract_size, &out_len);
+    free(raw);
+    if (!decoded)
+      return CRI_ERR_NG;
+    bool ok = true;
+    if (req > 0)
+    {
+      if (offset < out_len)
+      {
+        u64 n = req;
+        if (n > out_len - offset)
+          n = out_len - offset;
+        ok = guest_write_bytes(cpu, buffer, decoded + offset, (size_t)n);
+      }
+    }
+    free(decoded);
+    return ok ? CRI_OK : CRI_ERR_NG;
+  }
+
+  // Raw (uncompressed) entry: read the requested slice directly.
+  u64 raw_avail = file_size > offset ? file_size - offset : 0;
+  if (req > raw_avail)
+    req = raw_avail;
+  if (req == 0)
+    return CRI_OK;
+  return load_stream_to_guest(cpu, cpk->fp, actual + offset, req, buffer) ? CRI_OK : CRI_ERR_NG;
+}
+
+// ---------------------------------------------------------------------------
+// CRI FS API handlers.
+// ---------------------------------------------------------------------------
+
+static bool hle_binder_create(CPUState* cpu)
+{
+  const u32 out_ptr = cpu->gpr[3];
+  if (!out_ptr)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  binder_slot_t* slot = NULL;
+  for (size_t i = 0; i < CPK_MAX_BINDERS; ++i)
+  {
+    if (!g_binders[i].used)
+    {
+      slot = &g_binders[i];
+      break;
+    }
+  }
+  if (!slot)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+    return true;
+  }
+  slot->used = true;
+  slot->handle = g_next_binder_handle++;
+  if (g_next_binder_handle == 0)
+    g_next_binder_handle = 0x4B000001u;
+  if (!guest_write32(cpu, out_ptr, slot->handle))
+  {
+    slot->used = false;
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+    return true;
+  }
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+static bool hle_binder_set_priority(CPUState* cpu)
+{
+  (void)cpu;
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+static bool hle_binder_get_status(CPUState* cpu)
+{
+  const u32 id = cpu->gpr[3];
+  const u32 out_ptr = cpu->gpr[4];
+  bind_slot_t* b = find_bind(id);
+  u32 status = CRI_BINDER_STATUS_ERROR;
+  if (b)
+    status = b->status;
+  if (out_ptr)
+    guest_write32(cpu, out_ptr, status);
+  cpu->gpr[3] = b ? 0u : (u32)(s32)CRI_ERR_NG;
+  return true;
+}
+
+static bool hle_binder_unbind(CPUState* cpu)
+{
+  bind_slot_t* b = find_bind(cpu->gpr[3]);
+  if (b)
+  {
+    free_bind(b);
+    cpu->gpr[3] = 0;
+  }
+  else
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+  }
+  return true;
+}
+
+static bool hle_binder_bind_file(CPUState* cpu, bool is_cpk)
+{
+  const u32 binder = cpu->gpr[3];
+  const u32 path_ptr = cpu->gpr[5];
+  const u32 work_ptr = cpu->gpr[6];
+  const u32 work_size = cpu->gpr[7];
+  const u32 out_ptr = cpu->gpr[8];
+  (void)work_ptr;
+  (void)work_size;
+  if (out_ptr)
+    guest_write32(cpu, out_ptr, 0);
+  if (!find_binder(binder) || !path_ptr)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  char path[CPK_MAX_PATH];
+  if (!guest_read_string(cpu, path_ptr, path, sizeof(path)))
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  bind_slot_t* b = alloc_bind();
+  if (!b)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+    return true;
+  }
+  b->binder = binder;
+  normalize_path(path, b->path_key, sizeof(b->path_key), true);
+  char host[CPK_MAX_HOST_PATH];
+  const bool resolved = resolve_host_path(path, host, sizeof(host));
+  if (resolved)
+    snprintf(b->host_path, sizeof(b->host_path), "%s", host);
+  if (!resolved)
+  {
+    b->status = CRI_BINDER_STATUS_ERROR;
+  }
+  else if (is_cpk)
+  {
+    b->kind = BIND_KIND_CPK;
+    b->archive = cpk_archive_open(host);
+    b->status = b->archive ? CRI_BINDER_STATUS_COMPLETE : CRI_BINDER_STATUS_ERROR;
+  }
+  else
+  {
+    b->kind = BIND_KIND_FILE;
+    b->status = CRI_BINDER_STATUS_COMPLETE;
+  }
+  if (out_ptr)
+    guest_write32(cpu, out_ptr, b->id);
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+static bool lookup_cpk_for_loader(const bind_slot_t* b, const char* query, cpk_entry_t** out_e)
+{
+  if (!b || b->kind != BIND_KIND_CPK || !b->archive)
+    return false;
+  cpk_entry_t* e = cpk_find_entry(b->archive, query);
+  if (!e)
+    return false;
+  *out_e = e;
+  return true;
+}
+
+static bool hle_binder_get_file_size(CPUState* cpu)
+{
+  const u32 binder = cpu->gpr[3];
+  const u32 path_ptr = cpu->gpr[4];
+  const u32 out_ptr = cpu->gpr[5];
+  if (!path_ptr || !out_ptr)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  char path[CPK_MAX_PATH];
+  if (!guest_read_string(cpu, path_ptr, path, sizeof(path)))
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  FileLocation loc;
+  if (!locate_file(binder, path, &loc))
+  {
+    // Leave *out_ptr untouched on failure; the game initializes it to its
+    // not-found sentinel and tests that sentinel after this call.
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+    return true;
+  }
+  guest_write64(cpu, out_ptr, loc.size);
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+static bool hle_loader_create(CPUState* cpu)
+{
+  const u32 out_ptr = cpu->gpr[3];
+  if (!out_ptr)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  loader_slot_t* slot = NULL;
+  for (size_t i = 0; i < CPK_MAX_LOADERS; ++i)
+  {
+    if (!g_loaders[i].used)
+    {
+      slot = &g_loaders[i];
+      break;
+    }
+  }
+  if (!slot)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+    return true;
+  }
+  memset(slot, 0, sizeof(*slot));
+  slot->used = true;
+  slot->handle = g_next_loader_handle++;
+  if (g_next_loader_handle == 0)
+    g_next_loader_handle = 0x4C000001u;
+  slot->status = CRI_LOADER_STATUS_STOP;
+  if (!guest_write32(cpu, out_ptr, slot->handle))
+  {
+    slot->used = false;
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+    return true;
+  }
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+static bool hle_loader_destroy(CPUState* cpu)
+{
+  loader_slot_t* l = find_loader(cpu->gpr[3]);
+  if (l)
+  {
+    memset(l, 0, sizeof(*l));
+    cpu->gpr[3] = 0;
+  }
+  else
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+  }
+  return true;
+}
+
+static bool hle_loader_config(CPUState* cpu)
+{
+  loader_slot_t* l = find_loader(cpu->gpr[3]);
+  if (!l)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  l->config = cpu->gpr[4];
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+static bool hle_loader_callback(CPUState* cpu)
+{
+  loader_slot_t* l = find_loader(cpu->gpr[3]);
+  if (!l)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  l->cb_fn = cpu->gpr[4];
+  l->cb_arg = cpu->gpr[5];
+  l->cb_pending = false;
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+static bool hle_loader_set_flag(CPUState* cpu)
+{
+  // 0x80547248 stores a byte flag on the loader; the game only uses it as
+  // configuration state, so track acceptance without guest writes.
+  loader_slot_t* l = find_loader(cpu->gpr[3]);
+  if (!l)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+static bool hle_loader_stop(CPUState* cpu)
+{
+  loader_slot_t* l = find_loader(cpu->gpr[3]);
+  if (!l)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  if (l->status != CRI_LOADER_STATUS_COMPLETE && l->status != CRI_LOADER_STATUS_ERROR)
+  {
+    l->cancel = true;
+    l->status = CRI_LOADER_STATUS_STOP;
+  }
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+static bool hle_loader_get_status(CPUState* cpu)
+{
+  const u32 handle = cpu->gpr[3];
+  const u32 out_ptr = cpu->gpr[4];
+  loader_slot_t* l = find_loader(handle);
+  if (!l)
+  {
+    if (out_ptr)
+      guest_write32(cpu, out_ptr, CRI_LOADER_STATUS_ERROR);
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+    return true;
+  }
+  u32 status = l->status;
+  if (l->cancel && status != CRI_LOADER_STATUS_COMPLETE && status != CRI_LOADER_STATUS_ERROR)
+    status = CRI_LOADER_STATUS_STOP;
+  if (out_ptr)
+    guest_write32(cpu, out_ptr, status);
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+static bool loader_execute(CPUState* cpu, loader_slot_t* l, u32 binder, const char* path,
+                           u64 offset, u64 load_size, u64 buffer_size, u32 buffer, bool query_only)
+{
+  l->cancel = false;
+  if (!l->used || !path || !*path)
+  {
+    l->status = CRI_LOADER_STATUS_ERROR;
+    return false;
+  }
+
+  int result = CRI_ERR_NG;
+  FileLocation loc;
+  if (locate_file(binder, path, &loc))
+  {
+    if (query_only || (load_size == 0 && buffer == 0 && buffer_size == 0))
+      result = CRI_OK;
+    else if (loc.entry)
+      result = cpk_entry_load(loc.archive, loc.entry, offset, load_size, buffer_size, cpu, buffer);
+    else
+      result = load_loose_file(loc.host_path, offset, load_size, buffer_size, cpu, buffer);
+  }
+
+  if (result == CRI_OK)
+  {
+    l->status = CRI_LOADER_STATUS_COMPLETE;
+    cpu->gpr[3] = 0;
+  }
+  else
+  {
+    l->status = CRI_LOADER_STATUS_ERROR;
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+  }
+  if (l->cb_fn != 0)
+    l->cb_pending = true;
+  return result == CRI_OK;
+}
+
+static bool hle_loader_load(CPUState* cpu)
+{
+  const u32 handle = cpu->gpr[3];
+  const u32 binder = cpu->gpr[4];
+  const u32 path_ptr = cpu->gpr[5];
+  const u64 offset = ((u64)cpu->gpr[7] << 32) | (u64)cpu->gpr[8];
+  const u64 load_size = ((u64)cpu->gpr[9] << 32) | (u64)cpu->gpr[10];
+  const u32 sp = cpu->gpr[1];
+  const u32 buffer = guest_read32(cpu, sp + 8);
+  const u64 buffer_size = ((u64)guest_read32(cpu, sp + 16) << 32) | (u64)guest_read32(cpu, sp + 20);
+
+  loader_slot_t* l = find_loader(handle);
+  if (!l)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  if (!path_ptr)
+  {
+    l->status = CRI_LOADER_STATUS_ERROR;
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  char path[CPK_MAX_PATH];
+  if (!guest_read_string(cpu, path_ptr, path, sizeof(path)))
+  {
+    l->status = CRI_LOADER_STATUS_ERROR;
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  loader_execute(cpu, l, binder, path, offset, load_size, buffer_size, buffer, false);
+  return true;
+}
+
+static bool hle_loader_register_file(CPUState* cpu)
+{
+  const u32 handle = cpu->gpr[3];
+  const u32 binder = cpu->gpr[4];
+  const u32 path_ptr = cpu->gpr[5];
+  loader_slot_t* l = find_loader(handle);
+  if (!l || !path_ptr)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  char path[CPK_MAX_PATH];
+  if (!guest_read_string(cpu, path_ptr, path, sizeof(path)))
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  FileLocation loc;
+  if (!locate_file(binder, path, &loc))
+  {
+    l->registered = false;
+    l->status = CRI_LOADER_STATUS_ERROR;
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+    return true;
+  }
+  l->registered = true;
+  l->reg_binder = binder;
+  snprintf(l->reg_path, sizeof(l->reg_path), "%s", path);
+  l->reg_size = loc.size;
+  l->status = CRI_LOADER_STATUS_STOP;
+  l->cancel = false;
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+static bool hle_loader_load_registered(CPUState* cpu)
+{
+  const u32 handle = cpu->gpr[3];
+  const u64 offset = ((u64)cpu->gpr[5] << 32) | (u64)cpu->gpr[6];
+  const u64 load_size = ((u64)cpu->gpr[7] << 32) | (u64)cpu->gpr[8];
+  const u32 buffer = cpu->gpr[9];
+  const u32 sp = cpu->gpr[1];
+  const u64 buffer_size = ((u64)guest_read32(cpu, sp + 8) << 32) | (u64)guest_read32(cpu, sp + 12);
+
+  loader_slot_t* l = find_loader(handle);
+  if (!l)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  if (!l->registered)
+  {
+    l->status = CRI_LOADER_STATUS_ERROR;
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+    return true;
+  }
+  const bool query_only = (load_size == 0 && buffer == 0 && buffer_size == 0);
+  loader_execute(cpu, l, l->reg_binder, l->reg_path, offset, load_size, buffer_size, buffer,
+                 query_only);
+  return true;
+}
+
+static bool hle_loader_get_file_size(CPUState* cpu)
+{
+  const u32 handle = cpu->gpr[3];
+  const u32 out_ptr = cpu->gpr[4];
+  loader_slot_t* l = find_loader(handle);
+  if (!l || !out_ptr)
+  {
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_PARAM;
+    return true;
+  }
+  if (!l->registered)
+  {
+    guest_write64(cpu, out_ptr, UINT64_MAX);
+    cpu->gpr[3] = (u32)(s32)CRI_ERR_NG;
+    return true;
+  }
+  guest_write64(cpu, out_ptr, l->reg_size);
+  cpu->gpr[3] = 0;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Loader completion callback trampoline.
+// ---------------------------------------------------------------------------
+
+static loader_slot_t* take_pending_callback(void)
+{
+  for (size_t i = 0; i < CPK_MAX_LOADERS; ++i)
+  {
+    loader_slot_t* l = &g_loaders[i];
+    if (l->used && l->cb_pending && l->cb_fn != 0)
+    {
+      l->cb_pending = false;
+      return l;
+    }
+  }
+  return NULL;
+}
+
+static bool has_pending_callback(void)
+{
+  for (size_t i = 0; i < CPK_MAX_LOADERS; ++i)
+  {
+    const loader_slot_t* l = &g_loaders[i];
+    if (l->used && l->cb_pending && l->cb_fn != 0)
+      return true;
+  }
+  return false;
+}
+
+static void save_callback_context(CPUState* cpu)
+{
+  memcpy(g_cb.gpr, cpu->gpr, sizeof(g_cb.gpr));
+  g_cb.lr = cpu->lr;
+  g_cb.ctr = cpu->ctr;
+  g_cb.cr = cpu->cr;
+  g_cb.xer = cpu->xer;
+  g_cb.msr = cpu->msr;
+  g_cb.fpscr = cpu->fpscr;
+  memcpy(g_cb.fpr, cpu->fpr, sizeof(g_cb.fpr));
+  memcpy(g_cb.ps1, cpu->ps1, sizeof(g_cb.ps1));
+  g_cb.saved_valid = true;
+}
+
+static void restore_callback_context(CPUState* cpu)
+{
+  if (!g_cb.saved_valid)
+    return;
+  memcpy(cpu->gpr, g_cb.gpr, sizeof(g_cb.gpr));
+  cpu->lr = g_cb.lr;
+  cpu->ctr = g_cb.ctr;
+  cpu->cr = g_cb.cr;
+  cpu->xer = g_cb.xer;
+  cpu->msr = g_cb.msr;
+  cpu->fpscr = g_cb.fpscr;
+  memcpy(cpu->fpr, g_cb.fpr, sizeof(g_cb.fpr));
+  memcpy(cpu->ps1, g_cb.ps1, sizeof(g_cb.ps1));
+  g_cb.saved_valid = false;
+}
+
+static bool start_pending_callback(CPUState* cpu)
+{
+  loader_slot_t* l = take_pending_callback();
+  if (!l)
+    return false;
+  if (!g_cb.active)
+  {
+    save_callback_context(cpu);
+    g_cb.active = true;
+  }
+  cpu->gpr[3] = l->cb_arg;
+  cpu->gpr[4] = l->handle;
+  cpu->lr = CPK_CALLBACK_TRAMPOLINE;
+  cpu->pc = l->cb_fn & ~3u;
+  return true;
+}
+
+static bool handle_callback_return(CPUState* cpu)
+{
+  if (has_pending_callback())
+    return start_pending_callback(cpu);
+  restore_callback_context(cpu);
+  g_cb.active = false;
+  // Let the real criFs update run once after the callbacks.  The host hook
+  // recognises this address on the next dispatch and returns false once.
+  cpu->pc = CPK_CRI_UPDATE;
+  g_cb.skip_update_once = true;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point.
+// ---------------------------------------------------------------------------
+
+bool colors_cpk_hle_handle(CPUState* cpu, u32 address)
+{
+  if (!cpu)
+    return false;
+
+  // Callback trampoline and CRI update rendezvous.
+  if (address == CPK_CALLBACK_TRAMPOLINE && g_cb.active)
+    return handle_callback_return(cpu);
+  if (address == CPK_CRI_UPDATE)
+  {
+    if (g_cb.skip_update_once)
+    {
+      g_cb.skip_update_once = false;
+      return false;
+    }
+    if (!g_cb.active && has_pending_callback())
+      return start_pending_callback(cpu);
+    return false;
+  }
+
+  bool handled = false;
+  switch (address)
+  {
+  // CRI FS binder API.
+  case 0x8054C504u: // criFsBinder_Create
+    handled = hle_binder_create(cpu);
+    break;
+  case 0x8054DB90u: // criFsBinder_BindFile
+    handled = hle_binder_bind_file(cpu, false);
+    break;
+  case 0x8054CCC4u: // criFsBinder_BindCpk
+    handled = hle_binder_bind_file(cpu, true);
+    break;
+  case 0x80550A78u: // criFsBinder_SetPriority
+    handled = hle_binder_set_priority(cpu);
+    break;
+  case 0x8054E098u: // criFsBinder_GetStatus
+    handled = hle_binder_get_status(cpu);
+    break;
+  case 0x8054F1D8u: // criFsBinder_Unbind
+    handled = hle_binder_unbind(cpu);
+    break;
+  case 0x80550768u: // criFsBinder_GetFileSize
+    handled = hle_binder_get_file_size(cpu);
+    break;
+
+  // CRI FS loader API.
+  case 0x80545BD4u: // criFsLoader_Create
+    handled = hle_loader_create(cpu);
+    break;
+  case 0x80545E34u: // criFsLoader_Destroy
+    handled = hle_loader_destroy(cpu);
+    break;
+  case 0x805472FCu: // loader configuration
+    handled = hle_loader_config(cpu);
+    break;
+  case 0x80547248u: // loader flag
+    handled = hle_loader_set_flag(cpu);
+    break;
+  case 0x80546040u: // loader callback
+    handled = hle_loader_callback(cpu);
+    break;
+  case 0x80546090u: // criFsLoader_Load
+    handled = hle_loader_load(cpu);
+    break;
+  case 0x80546298u: // criFsLoader_RegisterFile
+    handled = hle_loader_register_file(cpu);
+    break;
+  case 0x80546360u: // criFsLoader_LoadRegisteredFile
+    handled = hle_loader_load_registered(cpu);
+    break;
+  case 0x805463B8u: // registered-file size query
+  case 0x805471BCu: // loader file-size query
+    handled = hle_loader_get_file_size(cpu);
+    break;
+  case 0x80547150u: // criFsLoader_GetStatus
+    handled = hle_loader_get_status(cpu);
+    break;
+  case 0x8054704Cu: // criFsLoader_Stop
+    handled = hle_loader_stop(cpu);
+    break;
+
+  default:
+    return false;
+  }
+  if (handled)
+    cpu->pc = cpu->lr & ~3u;
+  return handled;
+}
