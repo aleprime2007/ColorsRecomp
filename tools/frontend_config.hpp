@@ -30,8 +30,8 @@ struct ConfigResult {
   bool widescreen_hack = false;
   bool enable_60fps = true;
   std::string anti_aliasing = "None";
-  bool graphics_mods = false;
-  bool custom_textures = false;
+  bool graphics_mods = true;
+  bool custom_textures = true;
 
   // Input
   std::string controller;
