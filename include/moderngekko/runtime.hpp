@@ -32,12 +32,9 @@ struct GraphicsSettings
 {
   std::string backend;
   std::optional<float> internal_resolution_scale;
-  // "None", "MSAAx2/4/8" or "SSAAx2/4/8".
   std::string anti_aliasing = "None";
   bool widescreen_hack = false;
-  // Dolphin's graphics-mod system (per-game GraphicMods JSON + actions).
   bool graphics_mods = true;
-  // Custom/HD texture loading from <user>/Load/Textures/<game id>.
   bool custom_textures = true;
 };
 
@@ -77,12 +74,11 @@ struct RuntimeConfig
   bool headless = false;
   bool fullscreen = false;
   bool vsync = true;
-  bool allow_interpreter = false;
-  bool show_fps_in_title = true;
-  // Apply the Sonic Colors 60 FPS Action Replay patch on every VI field.
   bool enable_60fps = true;
+  bool allow_interpreter = false;
+  bool show_stats = false;
+  bool show_fps_in_title = true;
   std::optional<std::string> window_title;
-  // Boot straight into a savestate instead of from the title screen.
   std::optional<std::filesystem::path> load_state_path;
   AutomationSettings automation;
 };

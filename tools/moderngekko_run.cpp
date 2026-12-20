@@ -311,6 +311,7 @@ int RunMain(int argc, char **argv) {
   config.graphics.widescreen_hack = frontend_config.widescreen_hack;
   config.show_fps_in_title = frontend_config.show_fps_in_title;
   config.enable_60fps = frontend_config.enable_60fps;
+  config.show_stats = frontend_config.show_stats;
   config.graphics.graphics_mods =
       cli_graphics_mods.value_or(frontend_config.graphics_mods);
   config.graphics.custom_textures =

@@ -257,6 +257,9 @@ ConfigResult LoadConfig(const fs::path &user_directory,
       if (!ParseAntiAliasing(raw_value, &config.anti_aliasing))
         return {.error = "anti_aliasing must be None, MSAAx2/4/8 or "
                          "SSAAx2/4/8"};
+    } else if (key == "show_stats") {
+      if (!ParseBoolean(value, &config.show_stats))
+        return {.error = "show_stats must be true or false"};
     } else if (key == "nickname")
       config.netplay_nickname = raw_value;
     else if (key == "address")
@@ -364,12 +367,11 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
           "\n[Video]\n"
           "backend=" << graphics_backend << '\n'
        << "resolution_scale=" << FormatFloat(config.resolution_scale, 2) << '\n'
-       << "anti_aliasing=" << anti_aliasing << '\n'
        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
        << "vsync=" << (config.vsync ? "true" : "false") << '\n'
        << "widescreen_hack=" << (config.widescreen_hack ? "true" : "false") << '\n'
        << "60fps=" << (config.enable_60fps ? "true" : "false") << '\n'
-       << "show_fps_in_title=" << (config.show_fps_in_title ? "true" : "false") << '\n'
+       << "anti_aliasing=" << anti_aliasing << '\n'
        << "graphics_mods=" << (config.graphics_mods ? "true" : "false") << '\n'
        << "custom_textures=" << (config.custom_textures ? "true" : "false") << '\n'
        << "\n[Input]\n";
@@ -381,7 +383,10 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
     }
     file << "controller" << i + 1 << '=' << config.controllers[i] << '\n';
   }
-  file << "\n[Netplay]\n"
+  file << "\n[Debug]\n"
+       << "show_stats=" << (config.show_stats ? "true" : "false") << '\n'
+       << "show_fps_in_title=" << (config.show_fps_in_title ? "true" : "false") << '\n'
+       << "\n[Netplay]\n"
        << "nickname=" << config.netplay_nickname << '\n'
        << "address=" << config.netplay_address << '\n'
        << "port=" << config.netplay_port << '\n'

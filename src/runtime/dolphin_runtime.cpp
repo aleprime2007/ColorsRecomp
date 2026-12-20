@@ -970,10 +970,13 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
                impl->config.graphics.custom_textures ? "enabled" : "disabled");
 
   // Game stats
-  Config::SetBase(Config::GFX_SHOW_FPS, true);
-  Config::SetBase(Config::GFX_SHOW_VPS, true);
-  Config::SetBase(Config::GFX_SHOW_SPEED, true);
-  Config::SetBase(Config::GFX_SHOW_INTERNAL_RESOLUTION, true);
+  Config::SetBase(Config::GFX_SHOW_FPS, impl->config.show_stats);
+  Config::SetBase(Config::GFX_SHOW_VPS, impl->config.show_stats);
+  Config::SetBase(Config::GFX_SHOW_SPEED, impl->config.show_stats);
+  Config::SetBase(Config::GFX_SHOW_INTERNAL_RESOLUTION, impl->config.show_stats);
+  
+  // Hide Dolphin's on-screen notifications
+  Config::SetBase(Config::MAIN_OSD_MESSAGES, false);
 
 #if defined(HAVE_X11) && !defined(HAVE_WAYLAND)
   // The vendored fork no longer ships the Wayland platform; run through

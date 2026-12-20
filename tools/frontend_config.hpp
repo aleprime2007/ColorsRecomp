@@ -25,19 +25,21 @@ struct ConfigResult {
   std::string graphics_backend = "Vulkan";
 #endif
   float resolution_scale = 1;
-  // "None", "MSAAx2/4/8" or "SSAAx2/4/8".
-  std::string anti_aliasing = "None";
   bool fullscreen = true;
   bool vsync = true;
   bool widescreen_hack = false;
   bool enable_60fps = true;
-  bool show_fps_in_title = true;
-  bool graphics_mods = true;
-  bool custom_textures = true;
+  std::string anti_aliasing = "None";
+  bool graphics_mods = false;
+  bool custom_textures = false;
 
   // Input
   std::string controller;
   std::vector<std::string> controllers;
+
+  // Debug
+  bool show_stats = false;
+  bool show_fps_in_title = false;
 
   // Netplay
   std::string netplay_nickname = "Player";
