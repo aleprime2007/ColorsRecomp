@@ -27,6 +27,8 @@ set(COLORS_BATCH_SOURCE "" CACHE FILEPATH
     "Batched-dispatch override source")
 set(COLORS_HLE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/cpk_hle.c" CACHE FILEPATH
     "Game-specific HLE source (CRI CPK file reading)")
+set(COLORS_AUDIO_HLE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/audio_hle.c" CACHE FILEPATH
+    "Game-specific HLE source (native game audio decoding and mixing)")
 set(COLORS_MODULE_TARGET "" CACHE STRING
     "Name of the module target to extend")
 
@@ -63,10 +65,13 @@ set_target_properties("${COLORS_MODULE_TARGET}" PROPERTIES
 # Keep the wrapper sources out of the generated-chunk unity batches so a
 # change to the HLE layer does not force unrelated chunk files to be rebuilt.
 set_source_files_properties("${COLORS_BATCH_SOURCE}" "${COLORS_HLE_SOURCE}"
-    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    "${COLORS_AUDIO_HLE_SOURCE}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 target_sources("${COLORS_MODULE_TARGET}" PRIVATE
-    "${COLORS_BATCH_SOURCE}" "${COLORS_HLE_SOURCE}")
+    "${COLORS_BATCH_SOURCE}" "${COLORS_HLE_SOURCE}" "${COLORS_AUDIO_HLE_SOURCE}")
+if(NOT WIN32)
+    target_link_libraries("${COLORS_MODULE_TARGET}" PRIVATE ${CMAKE_DL_LIBS})
+endif()
 
 # Rename the template's export across the target; batch_dispatch.c #undefs the
 # macro at its top and defines the real, batching staticrecomp_get_module.

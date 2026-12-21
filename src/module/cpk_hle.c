@@ -1858,6 +1858,181 @@ static bool handle_callback_return(CPUState* cpu)
   return true;
 }
 
+
+// ---------------------------------------------------------------------------
+// Host-side file access for the audio HLE layer.
+// ---------------------------------------------------------------------------
+
+static cpk_archive_t* g_host_archive;
+
+static cpk_archive_t* host_cpk_archive(void)
+{
+  if (g_host_archive)
+    return g_host_archive;
+  char host[CPK_MAX_HOST_PATH];
+  if (!resolve_host_path("files/sonic2010_0.cpk", host, sizeof(host)))
+    return NULL;
+  g_host_archive = cpk_archive_open(host);
+  return g_host_archive;
+}
+
+static bool cpk_entry_read_host(cpk_archive_t* cpk, const cpk_entry_t* e, u8** out_data,
+                                u32* out_len)
+{
+  if (!cpk || !cpk->fp || !e || !out_data || !out_len)
+    return false;
+  *out_data = NULL;
+  *out_len = 0;
+  if (e->actual_offset >= cpk->host_size)
+    return false;
+  const u64 file_size = e->file_size;
+  if (file_size < 8 || file_size > CPK_MAX_RAW_ALLOC)
+    return false;
+  u8 magic[8];
+  if (CPK_FSEEK(cpk->fp, e->actual_offset) != 0 || fread(magic, 1, 8, cpk->fp) != 8)
+    return false;
+  if (memcmp(magic, "CRILAYLA", 8) == 0)
+  {
+    u8* raw = (u8*)malloc((size_t)file_size);
+    if (!raw)
+      return false;
+    if (CPK_FSEEK(cpk->fp, e->actual_offset) != 0 ||
+        fread(raw, 1, (size_t)file_size, cpk->fp) != file_size)
+    {
+      free(raw);
+      return false;
+    }
+    u64 decoded_len = 0;
+    u8* decoded = crilayla_decompress(raw, (size_t)file_size, e->extract_size, &decoded_len);
+    free(raw);
+    if (!decoded)
+      return false;
+    if (decoded_len > 0xffffffffull)
+    {
+      free(decoded);
+      return false;
+    }
+    *out_data = decoded;
+    *out_len = (u32)decoded_len;
+    return true;
+  }
+
+  u64 n = file_size;
+  if (e->extract_size && e->extract_size < n)
+    n = e->extract_size;
+  if (n > CPK_MAX_RAW_ALLOC)
+    return false;
+  u8* buf = (u8*)malloc((size_t)n);
+  if (!buf)
+    return false;
+  if (CPK_FSEEK(cpk->fp, e->actual_offset) != 0 || fread(buf, 1, (size_t)n, cpk->fp) != n)
+  {
+    free(buf);
+    return false;
+  }
+  *out_data = buf;
+  *out_len = (u32)n;
+  return true;
+}
+
+bool colors_cpk_hle_read_file(const char* path, uint8_t** out_data, uint32_t* out_len)
+{
+  if (!path || !out_data || !out_len)
+    return false;
+  *out_data = NULL;
+  *out_len = 0;
+
+  FileLocation loc;
+  if (locate_file(0, path, &loc))
+  {
+    if (loc.entry && loc.archive)
+    {
+      u8* data = NULL;
+      u32 len = 0;
+      if (!cpk_entry_read_host(loc.archive, loc.entry, &data, &len))
+        return false;
+      *out_data = data;
+      *out_len = len;
+      return true;
+    }
+    if (loc.host_path[0])
+    {
+      FILE* f = fopen(loc.host_path, "rb");
+      if (!f)
+        return false;
+      if (CPK_FSEEK_END(f) != 0)
+      {
+        fclose(f);
+        return false;
+      }
+      const long long sz = (long long)CPK_FTELL(f);
+      if (sz < 0 || (u64)sz > CPK_MAX_RAW_ALLOC)
+      {
+        fclose(f);
+        return false;
+      }
+      u8* buf = (u8*)malloc((size_t)sz);
+      if (!buf)
+      {
+        fclose(f);
+        return false;
+      }
+      if (CPK_FSEEK(f, 0) != 0 || (sz && fread(buf, 1, (size_t)sz, f) != (size_t)sz))
+      {
+        free(buf);
+        fclose(f);
+        return false;
+      }
+      fclose(f);
+      *out_data = buf;
+      *out_len = (u32)sz;
+      return true;
+    }
+  }
+
+  cpk_archive_t* cpk = host_cpk_archive();
+  cpk_entry_t* e = cpk_find_entry(cpk, path);
+  if (!e)
+    return false;
+  u8* data = NULL;
+  u32 len = 0;
+  if (!cpk_entry_read_host(cpk, e, &data, &len))
+    return false;
+  *out_data = data;
+  *out_len = len;
+  return true;
+}
+
+uint32_t colors_cpk_hle_list_files(const char* suffix, char* out_names, uint32_t cap)
+{
+  if (!suffix || !out_names || cap == 0)
+    return 0;
+  out_names[0] = 0;
+  cpk_archive_t* cpk = host_cpk_archive();
+  if (!cpk)
+    return 0;
+  const size_t suffix_len = strlen(suffix);
+  uint32_t used = 0;
+  uint32_t count = 0;
+  for (u32 i = 0; i < cpk->count; ++i)
+  {
+    const char* p = cpk->entries[i].path;
+    const size_t n = strlen(p);
+    if (n < suffix_len || strcmp(p + n - suffix_len, suffix) != 0)
+      continue;
+    ++count;
+    const size_t need = n + 1;
+    if (used + need < cap)
+    {
+      memcpy(out_names + used, p, n + 1);
+      used += (u32)need;
+    }
+  }
+  if (cap > 0)
+    out_names[cap - 1] = 0;
+  return count;
+}
+
 // ---------------------------------------------------------------------------
 // Entry point.
 // ---------------------------------------------------------------------------

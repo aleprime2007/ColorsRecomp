@@ -294,6 +294,7 @@ if(NOT COLORS_RUNTIME_ONLY)
         -DCOLORS_TEMPLATE_DIR=${COLORS_MODULE_TEMPLATE_DIR}
         -DCOLORS_BATCH_SOURCE=${CMAKE_SOURCE_DIR}/src/module/batch_dispatch.c
         -DCOLORS_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/cpk_hle.c
+        -DCOLORS_AUDIO_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/audio_hle.c
         -DCOLORS_MODULE_TARGET=${COLORS_MODULE_NAME})
     if(CMAKE_C_COMPILER)
         list(APPEND COLORS_MODULE_CONFIGURE_ARGS
@@ -735,8 +736,12 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
         tools/netplay_session.cpp
         tools/frontend_config.cpp
         tools/dol_patch.cpp
+        src/runtime/colors_audio_bridge.cpp
         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdl3.cpp
         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdlrenderer3.cpp)
+    # The loaded game module resolves the audio HLE host bridge by symbol name
+    # through the process symbol table.
+    set_target_properties(ColorsRecomp PROPERTIES ENABLE_EXPORTS ON)
     target_include_directories(ColorsRecomp PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/tools"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"

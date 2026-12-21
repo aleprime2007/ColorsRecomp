@@ -56,6 +56,7 @@
 // real name for the override below.
 #undef staticrecomp_get_module
 
+#include "audio_hle.h"
 #include "cpk_hle.h"
 
 #include <stdbool.h>
@@ -147,6 +148,11 @@ static void colors_instruction_fallback(CPUState* cpu, u32 raw, u32 cia)
 
 static bool colors_host_call(CPUState* cpu, u32 address)
 {
+  if (colors_audio_hle_handle(cpu, address))
+  {
+    g_batch_slow = 1;
+    return true;
+  }
   if (colors_cpk_hle_handle(cpu, address))
   {
     // The handler owns the resulting pc (normally the caller's LR, or a
@@ -209,6 +215,7 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
 {
   if (!g_template_dispatch)
     return 0;
+  colors_audio_hle_tick(ctx);
   if (!g_batch_enabled)
   {
     colors_hooks_install(ctx);
