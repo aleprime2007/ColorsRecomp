@@ -20,6 +20,9 @@
 #include "cpk_hle.h"
 
 #include <math.h>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1593,77 +1596,84 @@ static bool ah_voice_init(AhVoice* v, u32 player_idx, const AhLeafDef* leaf)
   return true;
 }
 
-// Render one 48 kHz output frame from a voice.  Returns false once the voice
-// has finished and should be deactivated.
-static bool ah_voice_render(AhVoice* v, u32 player_idx, float master_gain, float* out_l,
-                            float* out_r)
+// Mix one active voice into a block of 48 kHz output frames.  Voice state stays
+// in registers across the whole block and accumulation keeps the same per-frame
+// voice order as the old frame-at-a-time mixer.
+static void ah_voice_mix_block(AhVoice* v, float master_gain, float* mix_l,
+                               float* mix_r, u32 frames)
 {
-  if (!v->active || v->player_idx != player_idx)
-    return false;
-  if (v->delay_frames > 0)
+  for (u32 f = 0; f < frames; ++f)
   {
-    --v->delay_frames;
-    return true;
-  }
-  if (!v->decoder_ready)
-  {
-    s16 l0 = 0, r0 = 0;
-    if (!ah_voice_next_raw(v, &l0, &r0))
+    if (!v->active)
+      return;
+    if (v->delay_frames > 0)
+    {
+      --v->delay_frames;
+      continue;
+    }
+    if (!v->decoder_ready)
+    {
+      s16 l0 = 0, r0 = 0;
+      if (!ah_voice_next_raw(v, &l0, &r0))
+      {
+        v->active = false;
+        return;
+      }
+      v->prev_l = l0;
+      v->prev_r = r0;
+      v->curr_l = l0;
+      v->curr_r = r0;
+      s16 l1 = 0, r1 = 0;
+      if (ah_voice_next_raw(v, &l1, &r1))
+      {
+        v->curr_l = l1;
+        v->curr_r = r1;
+      }
+      else
+      {
+        v->src_done = true;
+      }
+      v->phase = 0.0;
+      v->decoder_ready = true;
+    }
+
+    while (v->phase >= 1.0)
+    {
+      if (v->src_done)
+        break;
+      v->prev_l = v->curr_l;
+      v->prev_r = v->curr_r;
+      s16 l = 0, r = 0;
+      if (!ah_voice_next_raw(v, &l, &r))
+      {
+        v->src_done = true;
+        v->phase = 0.0;
+        break;
+      }
+      v->curr_l = l;
+      v->curr_r = r;
+      v->phase -= 1.0;
+    }
+
+    if (v->src_done)
     {
       v->active = false;
-      return false;
+      return;
     }
-    v->prev_l = l0;
-    v->prev_r = r0;
-    v->curr_l = l0;
-    v->curr_r = r0;
-    s16 l1 = 0, r1 = 0;
-    if (ah_voice_next_raw(v, &l1, &r1))
-    {
-      v->curr_l = l1;
-      v->curr_r = r1;
-    }
-    else
-    {
-      v->src_done = true;
-    }
-    v->phase = 0.0;
-    v->decoder_ready = true;
-  }
 
-  while (v->phase >= 1.0)
-  {
-    if (v->src_done)
-      break;
-    v->prev_l = v->curr_l;
-    v->prev_r = v->curr_r;
-    s16 l = 0, r = 0;
-    if (!ah_voice_next_raw(v, &l, &r))
-    {
-      v->src_done = true;
-      v->phase = 0.0;
-      break;
-    }
-    v->curr_l = l;
-    v->curr_r = r;
-    v->phase -= 1.0;
+    const double t = v->phase;
+    const double dl = (double)v->curr_l - (double)v->prev_l;
+    const double dr = (double)v->curr_r - (double)v->prev_r;
+    const float out_l = (float)(((double)v->prev_l + dl * t) / 32768.0) *
+                        v->leaf.gain * master_gain;
+    const float out_r = (float)(((double)v->prev_r + dr * t) / 32768.0) *
+                        v->leaf.gain * master_gain;
+    mix_l[f] += out_l;
+    mix_r[f] += out_r;
+    v->phase += v->step;
+    if (v->phase >= 2.0)
+      v->phase = 1.999999; // guard against pathological sample-rate metadata
   }
-
-  if (v->src_done)
-  {
-    v->active = false;
-    return false;
-  }
-
-  const double t = v->phase;
-  const double dl = (double)v->curr_l - (double)v->prev_l;
-  const double dr = (double)v->curr_r - (double)v->prev_r;
-  *out_l = (float)(((double)v->prev_l + dl * t) / 32768.0) * v->leaf.gain * master_gain;
-  *out_r = (float)(((double)v->prev_r + dr * t) / 32768.0) * v->leaf.gain * master_gain;
-  v->phase += v->step;
-  if (v->phase >= 2.0)
-    v->phase = 1.999999; // guard against pathological sample-rate metadata
-  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1774,15 +1784,25 @@ static bool ah_player_start_cue(AhPlayer* p)
   return true;
 }
 
+static inline s32 ah_float_to_s32(float value)
+{
+#if defined(__x86_64__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+  return _mm_cvtss_si32(_mm_set_ss(value));
+#else
+  return (s32)lrintf(value);
+#endif
+}
+
 static void ah_mix_samples(s16* out, u32 frames)
 {
-  memset(out, 0, (size_t)frames * 2 * sizeof(s16));
   // Player master volume is already folded in via the SoundPlayer update
   // (slot 0x50).  Keep a modest fixed headroom for layered BGM main+fx.
   const float master = 0.72f;
-  for (u32 f = 0; f < frames; ++f)
+  AhVoice* active[AH_MAX_VOICES];
+  float active_gain[AH_MAX_VOICES];
+  u32 active_count = 0;
+  if (frames != 0)
   {
-    float mix_l = 0.0f, mix_r = 0.0f;
     for (u32 pidx = 0; pidx < AH_MAX_PLAYERS; ++pidx)
     {
       AhPlayer* p = &g_players[pidx];
@@ -1793,27 +1813,36 @@ static void ah_mix_samples(s16* out, u32 frames)
       for (u32 v = 0; v < AH_MAX_VOICES; ++v)
       {
         AhVoice* vo = &g_voices[v];
-        if (!vo->active || vo->player_idx != pidx)
-          continue;
-        float vl = 0.0f, vr = 0.0f;
-        if (ah_voice_render(vo, pidx, pm, &vl, &vr))
+        if (vo->active && vo->player_idx == pidx && active_count < AH_MAX_VOICES)
         {
-          mix_l += vl;
-          mix_r += vr;
+          active[active_count] = vo;
+          active_gain[active_count++] = pm;
         }
       }
     }
+  }
+  float mix_l[AH_OUT_CHUNK];
+  float mix_r[AH_OUT_CHUNK];
+  if (frames > AH_OUT_CHUNK)
+    frames = AH_OUT_CHUNK;
+  memset(mix_l, 0, (size_t)frames * sizeof(float));
+  memset(mix_r, 0, (size_t)frames * sizeof(float));
+  for (u32 i = 0; i < active_count; ++i)
+    ah_voice_mix_block(active[i], active_gain[i], mix_l, mix_r, frames);
+  for (u32 f = 0; f < frames; ++f)
+  {
+    float l = mix_l[f], r = mix_r[f];
     // Soft-limit the mix to avoid harsh clipping on layered passages.
-    if (mix_l > 1.0f)
-      mix_l = 1.0f;
-    else if (mix_l < -1.0f)
-      mix_l = -1.0f;
-    if (mix_r > 1.0f)
-      mix_r = 1.0f;
-    else if (mix_r < -1.0f)
-      mix_r = -1.0f;
-    s32 il = (s32)lrintf(mix_l * 32767.0f);
-    s32 ir = (s32)lrintf(mix_r * 32767.0f);
+    if (l > 1.0f)
+      l = 1.0f;
+    else if (l < -1.0f)
+      l = -1.0f;
+    if (r > 1.0f)
+      r = 1.0f;
+    else if (r < -1.0f)
+      r = -1.0f;
+    s32 il = ah_float_to_s32(l * 32767.0f);
+    s32 ir = ah_float_to_s32(r * 32767.0f);
     if (il > 32767) il = 32767;
     if (il < -32768) il = -32768;
     if (ir > 32767) ir = 32767;
@@ -1861,6 +1890,7 @@ static bool g_have_timebase;
 static double g_sample_accum;
 static s16 g_pending[AH_OUT_CHUNK * 2];
 static u32 g_pending_frames;
+static u32 g_tick_divider;
 
 static void ah_init_bridge(void)
 {
@@ -1932,6 +1962,8 @@ void colors_audio_hle_tick(CPUState* cpu)
   if (!cpu)
     return;
   ah_init_bridge();
+  if ((g_tick_divider++ & 7u) != 0u)
+    return;
   u64 tb = g_ticks_fn ? (u64)g_ticks_fn() : (u64)cpu->timebase;
   if (!g_have_timebase)
   {

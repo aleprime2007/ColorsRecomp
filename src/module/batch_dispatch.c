@@ -58,14 +58,15 @@
 
 #include "audio_hle.h"
 #include "cpk_hle.h"
+#include "generated.h"
 
 #include <stdbool.h>
 #include <stdlib.h>
 
-#define COLORS_BATCH_CYCLES_DEFAULT 64
-#define COLORS_BATCH_BLOCKS_DEFAULT 64
+#define COLORS_BATCH_CYCLES_DEFAULT 20000
+#define COLORS_BATCH_BLOCKS_DEFAULT 2048
 #define COLORS_BATCH_CYCLES_MIN 1
-#define COLORS_BATCH_CYCLES_MAX 4096
+#define COLORS_BATCH_CYCLES_MAX 16777216
 #define COLORS_BATCH_BLOCKS_MIN 1
 #define COLORS_BATCH_BLOCKS_MAX 4096
 
@@ -85,8 +86,8 @@ static s64 g_batch_cycles;
 static u32 g_batch_blocks;
 static u32 g_idle_pc;
 static int g_batch_slow;
-// Continue batches across gather-pipe (GX FIFO) writes; see colors_external_write.
 static bool g_batch_gx;
+static bool g_hooks_installed;
 
 // Saved hook set, valid only between colors_hooks_install/restore.
 typedef struct ColorsSavedHooks
@@ -141,32 +142,53 @@ static void colors_external_write32(CPUState* cpu, u32 ea, u32 value, u8 rid)
 
 static void colors_instruction_fallback(CPUState* cpu, u32 raw, u32 cia)
 {
-  g_batch_slow = 1;
+  // Cache maintenance instructions execute via the chassis fast path without
+  // changing architectural state.  Only icbi can invalidate a verified chunk,
+  // so dcbf/dcbst/dcbi (with dcache emulation off, the default) stay inside
+  // the batch; otherwise a 32-byte flush loop would end a batch every block.
+  bool batch_safe = false;
+  if ((raw >> 26) == 31u)
+  {
+    const u32 xo = (raw >> 1) & 0x3FFu;
+    batch_safe = xo == 54u || xo == 86u ||
+                 (xo == 470u && (cpu->msr & PPC_MSR_PR) == 0);
+  }
+  if (!batch_safe)
+    g_batch_slow = 1;
   g_saved_hooks.instruction_fallback(cpu, raw, cia);
 }
 
 // Guest function addresses covered by the module's CRI CPK/audio HLE.  Call
 // targets are checked here directly so the hot dispatch path does not need a
 // per-block host_call hook (chunks otherwise probe it for every block).
+// 64 KiB pages from 0x80545000 that can contain HLE entry points:
+// page 0/1 = CPK range, page 10 = audio thunks/methods, page 11 = player methods.
+static const u8 s_hle_page_mask[12] = {1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2};
+
 static inline bool colors_hle_call(CPUState* cpu, u32 address)
 {
-  if (address - 0x80545000u < 0x00011000u)
+  const u32 off = address - 0x80545000u;
+  const u32 page = off >> 16;
+  if (page < 12u && s_hle_page_mask[page] != 0u)
   {
-    cpu->pc = address;
-    if (colors_cpk_hle_handle(cpu, address))
+    if (off < 0x00011000u)
     {
-      g_batch_slow = 1;
-      return true;
+      cpu->pc = address;
+      if (colors_cpk_hle_handle(cpu, address))
+      {
+        g_batch_slow = 1;
+        return true;
+      }
     }
-  }
-  else if (address - 0x805ed000u < 0x00001000u ||
-           address - 0x805fd000u < 0x00004000u)
-  {
-    cpu->pc = address;
-    if (colors_audio_hle_handle(cpu, address))
+    else if (address - 0x805ed000u < 0x00001000u ||
+             address - 0x805fd000u < 0x00004000u)
     {
-      g_batch_slow = 1;
-      return true;
+      cpu->pc = address;
+      if (colors_audio_hle_handle(cpu, address))
+      {
+        g_batch_slow = 1;
+        return true;
+      }
     }
   }
   return false;
@@ -195,13 +217,99 @@ static void colors_hooks_install(CPUState* cpu)
   }
 }
 
-static void colors_hooks_restore(CPUState* cpu)
+static void colors_hooks_ensure(CPUState* cpu)
 {
-  cpu->external_read = g_saved_hooks.external_read;
-  cpu->external_write = g_saved_hooks.external_write;
-  cpu->external_read32 = g_saved_hooks.external_read32;
-  cpu->external_write32 = g_saved_hooks.external_write32;
-  cpu->instruction_fallback = g_saved_hooks.instruction_fallback;
+  if (g_hooks_installed)
+    return;
+  g_hooks_installed = true;
+  if (!g_batch_enabled)
+    return;
+  colors_hooks_install(cpu);
+}
+
+#define COLORS_CHUNK_BASE 0x800113C0u
+#define COLORS_CHUNK_SPAN 0x00701240u
+#define COLORS_CHUNK_SIZE 0x00004000u
+#define COLORS_CHUNK_COUNT ((COLORS_CHUNK_SPAN + COLORS_CHUNK_SIZE - 1u) / COLORS_CHUNK_SIZE)
+
+static DolRecompFunction s_chunk_fns[COLORS_CHUNK_COUNT];
+static u8 s_hle_chunk_flags[COLORS_CHUNK_COUNT];
+static bool s_chunk_fns_ready;
+
+static bool colors_range_overlaps(u32 a0, u32 a1, u32 b0, u32 b1)
+{
+  return a0 < b1 && b0 < a1;
+}
+
+static void colors_init_chunk_fns(void)
+{
+  if (s_chunk_fns_ready)
+    return;
+  s_chunk_fns_ready = true;
+  for (u32 i = 0; i < COLORS_CHUNK_COUNT; ++i)
+  {
+    const u32 base = COLORS_CHUNK_BASE + i * COLORS_CHUNK_SIZE;
+    s_chunk_fns[i] = dolrecomp_find_original(base);
+    if (colors_range_overlaps(base, base + COLORS_CHUNK_SIZE, 0x80545000u, 0x80556000u) ||
+        colors_range_overlaps(base, base + COLORS_CHUNK_SIZE, 0x805ed000u, 0x805ee000u) ||
+        colors_range_overlaps(base, base + COLORS_CHUNK_SIZE, 0x805fd000u, 0x80601000u))
+      s_hle_chunk_flags[i] = 1;
+  }
+}
+
+static inline DolRecompFunction colors_lookup_block(u32 address)
+{
+  const u32 offset = address - COLORS_CHUNK_BASE;
+  if (offset < COLORS_CHUNK_SPAN && (offset & 3u) == 0u)
+    return s_chunk_fns[offset >> 14];
+  if (address >= 0x80004000u && address < 0x80006720u &&
+      ((address - 0x80004000u) & 3u) == 0u)
+    return func_80004000;
+  return 0;
+}
+
+static inline int colors_dispatch_block(CPUState* ctx, u32 address)
+{
+  DolRecompFunction fn = colors_lookup_block(address);
+  if (fn)
+  {
+    ctx->pc = address;
+    fn(ctx);
+    return 1;
+  }
+  u32 alias;
+  if (dolrecomp_physical_pc_alias(ctx, address, &alias))
+  {
+    fn = colors_lookup_block(alias);
+    if (fn)
+    {
+      ctx->pc = alias;
+      fn(ctx);
+      return 1;
+    }
+  }
+  ctx->pc = address;
+  return 0;
+}
+
+static inline int colors_run_block(CPUState* ctx, u32 address)
+{
+  const u32 offset = address - COLORS_CHUNK_BASE;
+  if (offset < COLORS_CHUNK_SPAN && (offset & 3u) == 0u)
+  {
+    const u32 index = offset >> 14;
+    if (s_hle_chunk_flags[index] != 0u && colors_hle_call(ctx, address))
+      return 1;
+    const DolRecompFunction fn = s_chunk_fns[index];
+    if (!fn)
+      return 0;
+    ctx->pc = address;
+    fn(ctx);
+    return 1;
+  }
+  if (colors_hle_call(ctx, address))
+    return 1;
+  return colors_dispatch_block(ctx, address);
 }
 
 // --------------------------------------------------------------------------
@@ -215,25 +323,24 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
   colors_audio_hle_tick(ctx);
   if (!g_batch_enabled)
   {
-    if (colors_hle_call(ctx, address))
-      return 1;
-    colors_hooks_install(ctx);
-    const int ran = g_template_dispatch(ctx, address);
-    colors_hooks_restore(ctx);
-    return ran;
+    colors_hooks_ensure(ctx);
+    return colors_run_block(ctx, address);
   }
 
   const s64 start = ctx->downcount;
+  const s64 min_downcount = start - g_batch_cycles;
+  const u32 max_blocks = g_batch_blocks;
+  const u32 idle_pc = g_idle_pc;
   u32 pc = address;
   u32 blocks = 0;
   int ran = 0;
 
   g_batch_slow = 0;
-  colors_hooks_install(ctx);
+  colors_hooks_ensure(ctx);
 
-  while (blocks < g_batch_blocks)
+  while (blocks < max_blocks)
   {
-    if (!colors_hle_call(ctx, pc) && !g_template_dispatch(ctx, pc))
+    if (!colors_run_block(ctx, pc))
       break;
     ran = 1;
     ++blocks;
@@ -241,7 +348,7 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
     // Stop at the kernel idle loop's post-reschedule PC so the chassis can
     // fast-forward the idle spin via CoreTiming::Idle() instead of emulating
     // it for the rest of the slice.
-    if (g_idle_pc != 0 && ctx->pc == g_idle_pc)
+    if (idle_pc != 0 && ctx->pc == idle_pc)
       break;
 
     // Stop before the chassis loses the ability to see a state change.
@@ -250,14 +357,13 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
     // The chassis flushes ctx->downcount into ppc.downcount once per call;
     // keep the slice short so external-interrupt and timing latency stay
     // close to the per-block baseline.
-    if (start - ctx->downcount >= g_batch_cycles)
+    if (ctx->downcount <= min_downcount)
       break;
     if (ctx->pc == 0)
       break;
     pc = ctx->pc;
   }
 
-  colors_hooks_restore(ctx);
   return ran;
 }
 
@@ -347,6 +453,7 @@ COLORS_MODULE_EXPORT const StaticRecompModuleDesc* staticrecomp_get_module(void)
   {
     const StaticRecompModuleDesc* base = colors_template_get_module();
     s_desc = *base;
+    colors_init_chunk_fns();
     colors_batch_init(base);
     s_desc.dispatch = colors_batched_dispatch;
     s_initialised = 1;
