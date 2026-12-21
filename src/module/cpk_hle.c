@@ -602,6 +602,8 @@ typedef struct
   cpk_entry_t* entries;
   u32 count;
   u32 cap;
+  u32* hash_slots; // entry index + 1; 0 = empty
+  u32 hash_cap;
 } cpk_archive_t;
 
 static void cpk_archive_free(cpk_archive_t* cpk)
@@ -616,6 +618,7 @@ static void cpk_archive_free(cpk_archive_t* cpk)
       free(cpk->entries[i].path);
     free(cpk->entries);
   }
+  free(cpk->hash_slots);
   free(cpk);
 }
 
@@ -635,6 +638,39 @@ static bool cpk_add_entry(cpk_archive_t* cpk, const cpk_entry_t* e)
     cpk->cap = ncap;
   }
   cpk->entries[cpk->count++] = *e;
+  return true;
+}
+
+static u32 cpk_hash_path(const char* s)
+{
+  u32 h = 2166136261u;
+  while (*s)
+  {
+    h ^= (u8)*s++;
+    h *= 16777619u;
+  }
+  return h;
+}
+
+static bool cpk_archive_build_index(cpk_archive_t* cpk)
+{
+  if (!cpk || cpk->count == 0)
+    return true;
+  u32 cap = 16;
+  while (cap < cpk->count * 2u)
+    cap <<= 1;
+  cpk->hash_slots = (u32*)calloc(cap, sizeof(u32));
+  if (!cpk->hash_slots)
+    return false;
+  cpk->hash_cap = cap;
+  const u32 mask = cap - 1u;
+  for (u32 i = 0; i < cpk->count; ++i)
+  {
+    u32 slot = cpk_hash_path(cpk->entries[i].path) & mask;
+    while (cpk->hash_slots[slot] != 0)
+      slot = (slot + 1u) & mask;
+    cpk->hash_slots[slot] = i + 1u;
+  }
   return true;
 }
 
@@ -788,7 +824,31 @@ static cpk_archive_t* cpk_archive_open(const char* host_path)
     cpk->bias = content_offset - min_off;
   for (u32 i = 0; i < cpk->count; ++i)
     cpk->entries[i].actual_offset = cpk->entries[i].file_offset + cpk->bias;
+  if (!cpk_archive_build_index(cpk))
+  {
+    cpk_archive_free(cpk);
+    return NULL;
+  }
   return cpk;
+}
+
+static cpk_entry_t* cpk_find_entry_exact(cpk_archive_t* cpk, const char* q)
+{
+  if (!cpk || !cpk->hash_slots || cpk->hash_cap == 0 || !q || !q[0])
+    return NULL;
+  const u32 mask = cpk->hash_cap - 1u;
+  u32 slot = cpk_hash_path(q) & mask;
+  for (u32 probe = 0; probe < cpk->hash_cap; ++probe)
+  {
+    const u32 v = cpk->hash_slots[slot];
+    if (v == 0)
+      return NULL;
+    cpk_entry_t* e = &cpk->entries[v - 1u];
+    if (strcmp(e->path, q) == 0)
+      return e;
+    slot = (slot + 1u) & mask;
+  }
+  return NULL;
 }
 
 static cpk_entry_t* cpk_find_entry(cpk_archive_t* cpk, const char* path)
@@ -799,20 +859,11 @@ static cpk_entry_t* cpk_find_entry(cpk_archive_t* cpk, const char* path)
   normalize_path(path, q, sizeof(q), true);
   if (!q[0])
     return NULL;
-  for (u32 i = 0; i < cpk->count; ++i)
-  {
-    if (strcmp(cpk->entries[i].path, q) == 0)
-      return &cpk->entries[i];
-  }
+  cpk_entry_t* e = cpk_find_entry_exact(cpk, q);
+  if (e)
+    return e;
   if (strncmp(q, "files/", 6) == 0)
-  {
-    const char* q2 = q + 6;
-    for (u32 i = 0; i < cpk->count; ++i)
-    {
-      if (strcmp(cpk->entries[i].path, q2) == 0)
-        return &cpk->entries[i];
-    }
-  }
+    return cpk_find_entry_exact(cpk, q + 6);
   return NULL;
 }
 
@@ -830,7 +881,7 @@ typedef struct
   bool error;
 } CriBits;
 
-static u32 cri_get_bits(CriBits* b, int n)
+static inline u32 cri_get_bits(CriBits* b, int n)
 {
   u32 out = 0;
   int produced = 0;
@@ -923,34 +974,28 @@ static u8* crilayla_decompress(const u8* src, size_t src_len, u64 expected_out, 
         bits.error = true;
         break;
       }
-      u64 src_idx = backref;
-      u64 dst_idx = dest;
-      for (u64 k = 0; k < backref_length && bytes_output < uncompressed_size; ++k)
+      u64 copy_len = backref_length;
+      const u64 remaining = uncompressed_size - bytes_output;
+      if (copy_len > remaining)
+        copy_len = remaining;
+      u8* dst = result + dest;
+      const u8* src = result + backref;
+      const u64 dist = backref - dest;
+      if (dist == 1)
       {
-        if (src_idx >= total || dst_idx >= total)
-        {
-          bits.error = true;
-          break;
-        }
-        result[dst_idx] = result[src_idx];
-        ++bytes_output;
-        if (dst_idx == 0)
-        {
-          if (bytes_output < uncompressed_size)
-            bits.error = true;
-          break;
-        }
-        --dst_idx;
-        if (src_idx == 0)
-        {
-          if (bytes_output < uncompressed_size)
-            bits.error = true;
-          break;
-        }
-        --src_idx;
+        memset(dst - copy_len + 1, *src, (size_t)copy_len);
       }
-      if (bits.error)
-        break;
+      else if (dist >= copy_len)
+      {
+        // Non-overlapping backward copy: source lies past destination.
+        memmove(dst - copy_len + 1, src - copy_len + 1, (size_t)copy_len);
+      }
+      else
+      {
+        for (u64 k = 0; k < copy_len; ++k)
+          *dst-- = *src--;
+      }
+      bytes_output += copy_len;
     }
     else
     {

@@ -96,7 +96,6 @@ typedef struct ColorsSavedHooks
   PPCExternalRead32 external_read32;
   PPCExternalWrite32 external_write32;
   PPCInstructionFallback instruction_fallback;
-  PPCHostCall host_call;
 } ColorsSavedHooks;
 
 static ColorsSavedHooks g_saved_hooks;
@@ -146,27 +145,30 @@ static void colors_instruction_fallback(CPUState* cpu, u32 raw, u32 cia)
   g_saved_hooks.instruction_fallback(cpu, raw, cia);
 }
 
-static bool colors_host_call(CPUState* cpu, u32 address)
+// Guest function addresses covered by the module's CRI CPK/audio HLE.  Call
+// targets are checked here directly so the hot dispatch path does not need a
+// per-block host_call hook (chunks otherwise probe it for every block).
+static inline bool colors_hle_call(CPUState* cpu, u32 address)
 {
-  if (colors_audio_hle_handle(cpu, address))
+  if (address - 0x80545000u < 0x00011000u)
   {
-    g_batch_slow = 1;
-    return true;
+    cpu->pc = address;
+    if (colors_cpk_hle_handle(cpu, address))
+    {
+      g_batch_slow = 1;
+      return true;
+    }
   }
-  if (colors_cpk_hle_handle(cpu, address))
+  else if (address - 0x805ed000u < 0x00001000u ||
+           address - 0x805fd000u < 0x00004000u)
   {
-    // The handler owns the resulting pc (normally the caller's LR, or a
-    // deferred callback trampoline).
-    g_batch_slow = 1;
-    return true;
+    cpu->pc = address;
+    if (colors_audio_hle_handle(cpu, address))
+    {
+      g_batch_slow = 1;
+      return true;
+    }
   }
-  if (g_saved_hooks.host_call && g_saved_hooks.host_call(cpu, address))
-  {
-    g_batch_slow = 1;
-    return true;
-  }
-  // An unhandled lookup is not a boundary: dolrecomp_call probes this for
-  // every block.  Only an actual HLE call can perturb chassis-visible state.
   return false;
 }
 
@@ -177,7 +179,6 @@ static void colors_hooks_install(CPUState* cpu)
   g_saved_hooks.external_read32 = cpu->external_read32;
   g_saved_hooks.external_write32 = cpu->external_write32;
   g_saved_hooks.instruction_fallback = cpu->instruction_fallback;
-  g_saved_hooks.host_call = cpu->host_call;
 
   if (g_batch_enabled)
   {
@@ -192,9 +193,6 @@ static void colors_hooks_install(CPUState* cpu)
     if (cpu->instruction_fallback)
       cpu->instruction_fallback = colors_instruction_fallback;
   }
-  // CPK HLE must work even when batching is disabled or the chassis does not
-  // install a host_call hook of its own.
-  cpu->host_call = colors_host_call;
 }
 
 static void colors_hooks_restore(CPUState* cpu)
@@ -204,7 +202,6 @@ static void colors_hooks_restore(CPUState* cpu)
   cpu->external_read32 = g_saved_hooks.external_read32;
   cpu->external_write32 = g_saved_hooks.external_write32;
   cpu->instruction_fallback = g_saved_hooks.instruction_fallback;
-  cpu->host_call = g_saved_hooks.host_call;
 }
 
 // --------------------------------------------------------------------------
@@ -218,6 +215,8 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
   colors_audio_hle_tick(ctx);
   if (!g_batch_enabled)
   {
+    if (colors_hle_call(ctx, address))
+      return 1;
     colors_hooks_install(ctx);
     const int ran = g_template_dispatch(ctx, address);
     colors_hooks_restore(ctx);
@@ -234,7 +233,7 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
 
   while (blocks < g_batch_blocks)
   {
-    if (!g_template_dispatch(ctx, pc))
+    if (!colors_hle_call(ctx, pc) && !g_template_dispatch(ctx, pc))
       break;
     ran = 1;
     ++blocks;
