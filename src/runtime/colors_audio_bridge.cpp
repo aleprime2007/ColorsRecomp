@@ -9,7 +9,9 @@
 #include "AudioCommon/Mixer.h"
 #include "AudioCommon/SoundStream.h"
 #include "Core/System.h"
+#include "Core/HW/MemoryInterface.h"
 #include "Core/CoreTiming.h"
+#include "Core/PowerPC/StaticRecomp/StaticRecompCore.h"
 
 #include <atomic>
 #include <cstdint>
@@ -90,4 +92,26 @@ extern "C" COLORS_AUDIO_EXPORT void colors_runtime_audio_hle_active(unsigned int
   // The streaming mixer path is independent of the emulated DSP; nothing to
   // toggle in the backend.  The symbol exists so the module can verify the
   // bridge is present.
+}
+
+extern "C" COLORS_AUDIO_EXPORT void colors_runtime_gx_write_bytes(
+    CPUState* cpu, const unsigned char* data, unsigned int len)
+{
+  StaticRecompCore::HookExternalWriteGxBytes(cpu, data, len);
+}
+
+extern "C" COLORS_AUDIO_EXPORT unsigned short colors_runtime_mi_read16(unsigned int offset)
+{
+  return Core::System::GetInstance().GetMemoryInterface().FastRead16(offset);
+}
+
+extern "C" COLORS_AUDIO_EXPORT void colors_runtime_mi_write16(unsigned int offset,
+                                                             unsigned short value)
+{
+  Core::System::GetInstance().GetMemoryInterface().FastWrite16(offset, value);
+}
+
+extern "C" COLORS_AUDIO_EXPORT unsigned int colors_runtime_mi_timer7(void)
+{
+  return Core::System::GetInstance().GetMemoryInterface().FastReadTimerPacked(7u);
 }

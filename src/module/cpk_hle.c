@@ -21,6 +21,9 @@
 #define CPK_FSEEK_END(f) _fseeki64((f), 0, SEEK_END)
 #define CPK_FTELL(f) _ftelli64(f)
 #else
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #define CPK_FSEEK(f, off) fseeko((f), (off_t)(off), SEEK_SET)
 #define CPK_FSEEK_END(f) fseeko((f), 0, SEEK_END)
 #define CPK_FTELL(f) ftello(f)
@@ -259,15 +262,29 @@ static bool host_file_exists(const char* path)
 {
   if (!path || !*path)
     return false;
+#if !defined(_WIN32)
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#else
   FILE* f = fopen(path, "rb");
   if (!f)
     return false;
   fclose(f);
   return true;
+#endif
 }
 
 static bool host_file_size(const char* path, u64* size)
 {
+  if (!path || !*path || !size)
+    return false;
+#if !defined(_WIN32)
+  struct stat st;
+  if (stat(path, &st) != 0 || st.st_size < 0)
+    return false;
+  *size = (u64)st.st_size;
+  return true;
+#else
   FILE* f = fopen(path, "rb");
   if (!f)
     return false;
@@ -283,6 +300,7 @@ static bool host_file_size(const char* path, u64* size)
   }
   fclose(f);
   return ok;
+#endif
 }
 
 static const char* hle_game_root(void)
@@ -593,6 +611,18 @@ typedef struct
   u32 id;
 } cpk_entry_t;
 
+#define CPK_DECODE_CACHE_SLOTS 24
+#define CPK_DECODE_CACHE_MAX_ENTRY (2u * 1024u * 1024u)
+#define CPK_DECODE_CACHE_MAX_TOTAL (24u * 1024u * 1024u)
+
+typedef struct
+{
+  u32 entry_index; // index + 1; 0 = empty
+  u32 tick;
+  u32 len;
+  u8* data;
+} cpk_decode_cache_entry;
+
 typedef struct
 {
   char host_path[CPK_MAX_HOST_PATH];
@@ -604,12 +634,24 @@ typedef struct
   u32 cap;
   u32* hash_slots; // entry index + 1; 0 = empty
   u32 hash_cap;
+  u32 refs;
+  u32 lru_tick;
+  bool in_open_cache;
+  const u8* map;
+  u64 map_size;
+  cpk_decode_cache_entry decoded[CPK_DECODE_CACHE_SLOTS];
+  u64 decoded_bytes;
+  u32 decoded_tick;
 } cpk_archive_t;
 
-static void cpk_archive_free(cpk_archive_t* cpk)
+static void cpk_archive_destroy(cpk_archive_t* cpk)
 {
   if (!cpk)
     return;
+#if !defined(_WIN32)
+  if (cpk->map && cpk->map_size)
+    munmap((void*)cpk->map, (size_t)cpk->map_size);
+#endif
   if (cpk->fp)
     fclose(cpk->fp);
   if (cpk->entries)
@@ -618,8 +660,232 @@ static void cpk_archive_free(cpk_archive_t* cpk)
       free(cpk->entries[i].path);
     free(cpk->entries);
   }
+  for (u32 i = 0; i < CPK_DECODE_CACHE_SLOTS; ++i)
+    free(cpk->decoded[i].data);
   free(cpk->hash_slots);
   free(cpk);
+}
+
+static void cpk_archive_free(cpk_archive_t* cpk)
+{
+  if (!cpk || cpk->refs == 0)
+    return;
+  --cpk->refs;
+  if (cpk->refs == 0 && !cpk->in_open_cache)
+    cpk_archive_destroy(cpk);
+}
+
+static bool cpk_archive_read_at(cpk_archive_t* cpk, u64 offset, void* out, size_t len)
+{
+  if (!cpk || offset > cpk->host_size || (u64)len > cpk->host_size - offset)
+    return false;
+  if (cpk->map && cpk->map_size)
+  {
+    memcpy(out, cpk->map + offset, len);
+    return true;
+  }
+  if (!cpk->fp)
+    return false;
+  if (CPK_FSEEK(cpk->fp, offset) != 0)
+    return false;
+  return fread(out, 1, len, cpk->fp) == len;
+}
+
+static const u8* cpk_archive_ptr(cpk_archive_t* cpk, u64 offset, size_t len)
+{
+  if (!cpk || !cpk->map || offset > cpk->host_size ||
+      (u64)len > cpk->host_size - offset)
+    return NULL;
+  return cpk->map + offset;
+}
+
+static const u8* cpk_decode_cache_find(cpk_archive_t* cpk, u32 entry_index, u32* out_len)
+{
+  for (u32 i = 0; i < CPK_DECODE_CACHE_SLOTS; ++i)
+  {
+    cpk_decode_cache_entry* c = &cpk->decoded[i];
+    if (c->entry_index == entry_index + 1u && c->data)
+    {
+      c->tick = ++cpk->decoded_tick;
+      if (out_len)
+        *out_len = c->len;
+      return c->data;
+    }
+  }
+  return NULL;
+}
+
+// Takes ownership of data on success.
+static void cpk_decode_cache_add(cpk_archive_t* cpk, u32 entry_index, u8* data, u32 len)
+{
+  if (!cpk || !data || len == 0 || len > CPK_DECODE_CACHE_MAX_ENTRY)
+  {
+    free(data);
+    return;
+  }
+  if (cpk->decoded_bytes + len > CPK_DECODE_CACHE_MAX_TOTAL)
+  {
+    u32 victim = 0;
+    u32 best_tick = UINT32_MAX;
+    u64 best_len = 0;
+    for (u32 i = 0; i < CPK_DECODE_CACHE_SLOTS; ++i)
+    {
+      cpk_decode_cache_entry* c = &cpk->decoded[i];
+      if (c->data && c->tick < best_tick)
+      {
+        best_tick = c->tick;
+        victim = i;
+        best_len = c->len;
+      }
+    }
+    if (best_tick != UINT32_MAX)
+    {
+      cpk_decode_cache_entry* c = &cpk->decoded[victim];
+      free(c->data);
+      c->data = NULL;
+      c->len = 0;
+      c->entry_index = 0;
+      if (cpk->decoded_bytes >= best_len)
+        cpk->decoded_bytes -= best_len;
+      else
+        cpk->decoded_bytes = 0;
+    }
+  }
+  if (cpk->decoded_bytes + len > CPK_DECODE_CACHE_MAX_TOTAL)
+  {
+    free(data);
+    return;
+  }
+  u32 slot = 0;
+  u32 oldest_tick = UINT32_MAX;
+  for (u32 i = 0; i < CPK_DECODE_CACHE_SLOTS; ++i)
+  {
+    cpk_decode_cache_entry* c = &cpk->decoded[i];
+    if (c->entry_index == entry_index + 1u)
+    {
+      free(c->data);
+      if (cpk->decoded_bytes >= c->len)
+        cpk->decoded_bytes -= c->len;
+      c->data = data;
+      c->len = len;
+      c->tick = ++cpk->decoded_tick;
+      cpk->decoded_bytes += len;
+      return;
+    }
+    if (!c->data)
+    {
+      slot = i;
+      oldest_tick = 0;
+      break;
+    }
+    if (c->tick < oldest_tick)
+    {
+      oldest_tick = c->tick;
+      slot = i;
+    }
+  }
+  cpk_decode_cache_entry* c = &cpk->decoded[slot];
+  if (c->data)
+  {
+    free(c->data);
+    if (cpk->decoded_bytes >= c->len)
+      cpk->decoded_bytes -= c->len;
+    else
+      cpk->decoded_bytes = 0;
+  }
+  c->entry_index = entry_index + 1u;
+  c->data = data;
+  c->len = len;
+  c->tick = ++cpk->decoded_tick;
+  cpk->decoded_bytes += len;
+}
+
+#define CPK_OPEN_CACHE_SLOTS 4
+static cpk_archive_t* g_cpk_open_cache[CPK_OPEN_CACHE_SLOTS];
+static u64 g_cpk_open_tick;
+
+static void cpk_open_cache_add(cpk_archive_t* cpk)
+{
+  if (!cpk)
+    return;
+  u32 slot = CPK_OPEN_CACHE_SLOTS;
+  for (u32 i = 0; i < CPK_OPEN_CACHE_SLOTS; ++i)
+  {
+    if (!g_cpk_open_cache[i])
+    {
+      slot = i;
+      break;
+    }
+  }
+  if (slot == CPK_OPEN_CACHE_SLOTS)
+  {
+    u64 best_tick = UINT64_MAX;
+    slot = 0;
+    for (u32 i = 0; i < CPK_OPEN_CACHE_SLOTS; ++i)
+    {
+      cpk_archive_t* c = g_cpk_open_cache[i];
+      if (c && c->refs == 0 && c->lru_tick < best_tick)
+      {
+        best_tick = c->lru_tick;
+        slot = i;
+      }
+    }
+    if (best_tick == UINT64_MAX)
+    {
+      for (u32 i = 0; i < CPK_OPEN_CACHE_SLOTS; ++i)
+      {
+        cpk_archive_t* c = g_cpk_open_cache[i];
+        if (c && c->lru_tick < best_tick)
+        {
+          best_tick = c->lru_tick;
+          slot = i;
+        }
+      }
+    }
+    cpk_archive_t* old = g_cpk_open_cache[slot];
+    if (old)
+    {
+      old->in_open_cache = false;
+      if (old->refs == 0)
+        cpk_archive_destroy(old);
+    }
+  }
+  cpk->in_open_cache = true;
+  cpk->lru_tick = (u32)++g_cpk_open_tick;
+  g_cpk_open_cache[slot] = cpk;
+}
+
+// Returns a pointer directly into the mapped archive when available, or a
+// malloc'd copy via *owned when falling back to stdio.
+static const u8* cpk_read_utf_table(cpk_archive_t* cpk, u64 offset, u8** owned, u32* out_len)
+{
+  if (owned)
+    *owned = NULL;
+  if (!cpk || !out_len)
+    return NULL;
+  const u8* hdr = cpk_archive_ptr(cpk, offset, 8u);
+  if (hdr && memcmp(hdr, "@UTF", 4) == 0)
+  {
+    const u32 size = cpk_read_be32(hdr + 4);
+    if (size >= 24u && size <= (64u << 20) &&
+        cpk_archive_ptr(cpk, offset, (u64)size + 8u))
+    {
+      *out_len = size + 8u;
+      return hdr;
+    }
+  }
+  if (!cpk->fp)
+    return NULL;
+  u8* buf = NULL;
+  u32 len = 0;
+  if (!read_utf_table_file(cpk->fp, offset, &buf, &len))
+    return NULL;
+  if (owned)
+    *owned = buf;
+  else
+    free(buf);
+  *out_len = len;
+  return buf;
 }
 
 static bool cpk_add_entry(cpk_archive_t* cpk, const cpk_entry_t* e)
@@ -676,6 +942,19 @@ static bool cpk_archive_build_index(cpk_archive_t* cpk)
 
 static cpk_archive_t* cpk_archive_open(const char* host_path)
 {
+  if (!host_path || !*host_path)
+    return NULL;
+  for (u32 i = 0; i < CPK_OPEN_CACHE_SLOTS; ++i)
+  {
+    cpk_archive_t* c = g_cpk_open_cache[i];
+    if (c && strcmp(c->host_path, host_path) == 0)
+    {
+      ++c->refs;
+      c->lru_tick = (u32)++g_cpk_open_tick;
+      return c;
+    }
+  }
+
   FILE* f = fopen(host_path, "rb");
   if (!f)
     return NULL;
@@ -687,24 +966,47 @@ static cpk_archive_t* cpk_archive_open(const char* host_path)
     return NULL;
   }
   cpk->fp = f;
+  cpk->refs = 1;
   snprintf(cpk->host_path, sizeof(cpk->host_path), "%s", host_path);
 
-  // Validate the outer "CPK " header and get the host file size.
-  u8 magic[16];
-  if (CPK_FSEEK(f, 0) != 0 || fread(magic, 1, 16, f) != 16 || memcmp(magic, "CPK ", 4) != 0)
+#if !defined(_WIN32)
+  struct stat st;
+  if (fstat(fileno(f), &st) == 0 && st.st_size > 0)
+    cpk->host_size = (u64)st.st_size;
+  else if (!host_file_size(host_path, &cpk->host_size))
   {
     cpk_archive_free(cpk);
     return NULL;
   }
+  if (cpk->host_size > 0 && (u64)cpk->host_size <= (u64)SIZE_MAX)
+  {
+    void* m = mmap(NULL, (size_t)cpk->host_size, PROT_READ, MAP_PRIVATE, fileno(f), 0);
+    if (m != MAP_FAILED)
+    {
+      cpk->map = (const u8*)m;
+      cpk->map_size = cpk->host_size;
+    }
+  }
+#else
   if (!host_file_size(host_path, &cpk->host_size))
   {
     cpk_archive_free(cpk);
     return NULL;
   }
+#endif
 
-  u8* hbuf = NULL;
+  // Validate the outer "CPK " header and get the host file size.
+  u8 magic[16];
+  if (!cpk_archive_read_at(cpk, 0, magic, 16) || memcmp(magic, "CPK ", 4) != 0)
+  {
+    cpk_archive_free(cpk);
+    return NULL;
+  }
+
+  u8* hown = NULL;
   u32 hlen = 0;
-  if (!read_utf_table_file(f, 0x10, &hbuf, &hlen))
+  const u8* hbuf = cpk_read_utf_table(cpk, 0x10, &hown, &hlen);
+  if (!hbuf)
   {
     cpk_archive_free(cpk);
     return NULL;
@@ -712,7 +1014,7 @@ static cpk_archive_t* cpk_archive_open(const char* host_path)
   UtfTable h;
   if (!utf_init(&h, hbuf, hlen))
   {
-    free(hbuf);
+    free(hown);
     cpk_archive_free(cpk);
     return NULL;
   }
@@ -720,13 +1022,13 @@ static cpk_archive_t* cpk_archive_open(const char* host_path)
   const int c_toc = utf_col(&h, "TocOffset");
   if (c_content < 0 || c_toc < 0)
   {
-    free(hbuf);
+    free(hown);
     cpk_archive_free(cpk);
     return NULL;
   }
   const u64 content_offset = utf_get_u64(&h, 0, c_content);
   const u64 toc_offset = utf_get_u64(&h, 0, c_toc);
-  free(hbuf);
+  free(hown);
 
   if (toc_offset >= cpk->host_size)
   {
@@ -737,13 +1039,14 @@ static cpk_archive_t* cpk_archive_open(const char* host_path)
   // TOC is preceded by a 16-byte "TOC " chunk header in normal CPK files.
   u64 table_off = toc_offset;
   u8 toc_hdr[16];
-  if (CPK_FSEEK(f, toc_offset) == 0 && fread(toc_hdr, 1, 16, f) == 16 &&
+  if (cpk_archive_read_at(cpk, toc_offset, toc_hdr, 16) &&
       memcmp(toc_hdr, "@UTF", 4) != 0)
     table_off = toc_offset + 16;
 
-  u8* tbuf = NULL;
+  u8* town = NULL;
   u32 tlen = 0;
-  if (!read_utf_table_file(f, table_off, &tbuf, &tlen))
+  const u8* tbuf = cpk_read_utf_table(cpk, table_off, &town, &tlen);
+  if (!tbuf)
   {
     cpk_archive_free(cpk);
     return NULL;
@@ -751,7 +1054,7 @@ static cpk_archive_t* cpk_archive_open(const char* host_path)
   UtfTable toc;
   if (!utf_init(&toc, tbuf, tlen))
   {
-    free(tbuf);
+    free(town);
     cpk_archive_free(cpk);
     return NULL;
   }
@@ -763,7 +1066,7 @@ static cpk_archive_t* cpk_archive_open(const char* host_path)
   const int c_id = utf_col(&toc, "ID");
   if (c_name < 0 || c_fsize < 0 || c_esize < 0 || c_offset < 0)
   {
-    free(tbuf);
+    free(town);
     cpk_archive_free(cpk);
     return NULL;
   }
@@ -796,7 +1099,7 @@ static cpk_archive_t* cpk_archive_open(const char* host_path)
     e.path = cpk_strdup(norm);
     if (!e.path)
     {
-      free(tbuf);
+      free(town);
       cpk_archive_free(cpk);
       return NULL;
     }
@@ -809,12 +1112,12 @@ static cpk_archive_t* cpk_archive_open(const char* host_path)
     if (!cpk_add_entry(cpk, &e))
     {
       free(e.path);
-      free(tbuf);
+      free(town);
       cpk_archive_free(cpk);
       return NULL;
     }
   }
-  free(tbuf);
+  free(town);
 
   // This archive format stores TOC file offsets relative to a base that is
   // the distance between ContentOffset and the first file offset (0x800 for
@@ -829,6 +1132,7 @@ static cpk_archive_t* cpk_archive_open(const char* host_path)
     cpk_archive_free(cpk);
     return NULL;
   }
+  cpk_open_cache_add(cpk);
   return cpk;
 }
 
@@ -851,13 +1155,9 @@ static cpk_entry_t* cpk_find_entry_exact(cpk_archive_t* cpk, const char* q)
   return NULL;
 }
 
-static cpk_entry_t* cpk_find_entry(cpk_archive_t* cpk, const char* path)
+static cpk_entry_t* cpk_find_entry_key(cpk_archive_t* cpk, const char* q)
 {
-  if (!cpk || !path)
-    return NULL;
-  char q[CPK_MAX_PATH];
-  normalize_path(path, q, sizeof(q), true);
-  if (!q[0])
+  if (!cpk || !q || !q[0])
     return NULL;
   cpk_entry_t* e = cpk_find_entry_exact(cpk, q);
   if (e)
@@ -865,6 +1165,15 @@ static cpk_entry_t* cpk_find_entry(cpk_archive_t* cpk, const char* path)
   if (strncmp(q, "files/", 6) == 0)
     return cpk_find_entry_exact(cpk, q + 6);
   return NULL;
+}
+
+static cpk_entry_t* cpk_find_entry(cpk_archive_t* cpk, const char* path)
+{
+  if (!cpk || !path)
+    return NULL;
+  char q[CPK_MAX_PATH];
+  normalize_path(path, q, sizeof(q), true);
+  return cpk_find_entry_key(cpk, q);
 }
 
 // ---------------------------------------------------------------------------
@@ -1176,6 +1485,8 @@ static bool locate_file(u32 binder, const char* path, FileLocation* loc)
 
   char q[CPK_MAX_PATH];
   normalize_path(path, q, sizeof(q), true);
+  if (!q[0])
+    return false;
 
   // CPK binds attached to the requested binder, then any bound CPK.
   for (int pass = 0; pass < 2; ++pass)
@@ -1188,7 +1499,7 @@ static bool locate_file(u32 binder, const char* path, FileLocation* loc)
         continue;
       if (pass == 0 && b->binder != binder)
         continue;
-      cpk_entry_t* e = cpk_find_entry(b->archive, path);
+      cpk_entry_t* e = cpk_find_entry_key(b->archive, q);
       if (!e)
         continue;
       loc->bind = b;
@@ -1288,10 +1599,44 @@ static int load_loose_file(const char* host_path, u64 offset, u64 load_size, u64
   return ok ? CRI_OK : CRI_ERR_NG;
 }
 
+static u32 cpk_entry_index(const cpk_archive_t* cpk, const cpk_entry_t* e)
+{
+  if (!cpk || !cpk->entries || !e || e < cpk->entries || e >= cpk->entries + cpk->count)
+    return UINT32_MAX;
+  return (u32)(e - cpk->entries);
+}
+
+static bool cpk_copy_decoded_to_guest(CPUState* cpu, const u8* decoded, u64 decoded_len,
+                                      u64 offset, u64 req, u32 buffer)
+{
+  if (req == 0 || offset >= decoded_len)
+    return true;
+  u64 n = req;
+  if (n > decoded_len - offset)
+    n = decoded_len - offset;
+  return guest_write_bytes(cpu, buffer, decoded + offset, (size_t)n);
+}
+
+static bool cpk_archive_slice_to_guest(CPUState* cpu, cpk_archive_t* cpk, u64 host_offset,
+                                       u64 req, u32 buffer)
+{
+  if (req == 0)
+    return true;
+  if (req <= (u64)SIZE_MAX)
+  {
+    const u8* p = cpk_archive_ptr(cpk, host_offset, (size_t)req);
+    if (p)
+      return guest_write_bytes(cpu, buffer, p, (size_t)req);
+  }
+  if (!cpk || !cpk->fp)
+    return false;
+  return load_stream_to_guest(cpu, cpk->fp, host_offset, req, buffer);
+}
+
 static int cpk_entry_load(cpk_archive_t* cpk, const cpk_entry_t* e, u64 offset, u64 load_size,
                           u64 buffer_size, CPUState* cpu, u32 buffer)
 {
-  if (!cpk || !cpk->fp || !e)
+  if (!cpk || (!cpk->fp && !cpk->map) || !e)
     return CRI_ERR_NG;
   const u64 actual = e->actual_offset;
   if (actual >= cpk->host_size)
@@ -1308,42 +1653,58 @@ static int cpk_entry_load(cpk_archive_t* cpk, const cpk_entry_t* e, u64 offset, 
   if (req > 0 && !buffer)
     return CRI_ERR_NG;
 
+  const u32 idx = cpk_entry_index(cpk, e);
+  if (idx != UINT32_MAX)
+  {
+    u32 cached_len = 0;
+    const u8* cached = cpk_decode_cache_find(cpk, idx, &cached_len);
+    if (cached)
+    {
+      const bool ok = cpk_copy_decoded_to_guest(cpu, cached, cached_len, offset, req, buffer);
+      return ok ? CRI_OK : CRI_ERR_NG;
+    }
+  }
+
   u8 magic[8];
   const u64 file_size = e->file_size;
   if (file_size < 8)
     return CRI_ERR_NG;
-  if (CPK_FSEEK(cpk->fp, actual) != 0 || fread(magic, 1, 8, cpk->fp) != 8)
+  const u8* magic_ptr = cpk_archive_ptr(cpk, actual, 8u);
+  if (magic_ptr)
+    memcpy(magic, magic_ptr, 8);
+  else if (!cpk_archive_read_at(cpk, actual, magic, 8))
     return CRI_ERR_NG;
 
   if (memcmp(magic, "CRILAYLA", 8) == 0)
   {
     if (file_size > CPK_MAX_RAW_ALLOC)
       return CRI_ERR_NG;
-    u8* raw = (u8*)malloc((size_t)file_size);
-    if (!raw)
-      return CRI_ERR_NG;
-    if (CPK_FSEEK(cpk->fp, actual) != 0 || fread(raw, 1, (size_t)file_size, cpk->fp) != file_size)
+    const u8* raw_ptr = cpk_archive_ptr(cpk, actual, (size_t)file_size);
+    u8* raw_owned = NULL;
+    if (!raw_ptr)
     {
-      free(raw);
-      return CRI_ERR_NG;
+      if (!cpk->fp)
+        return CRI_ERR_NG;
+      raw_owned = (u8*)malloc((size_t)file_size);
+      if (!raw_owned)
+        return CRI_ERR_NG;
+      if (!cpk_archive_read_at(cpk, actual, raw_owned, (size_t)file_size))
+      {
+        free(raw_owned);
+        return CRI_ERR_NG;
+      }
+      raw_ptr = raw_owned;
     }
     u64 out_len = 0;
-    u8* decoded = crilayla_decompress(raw, (size_t)file_size, e->extract_size, &out_len);
-    free(raw);
+    u8* decoded = crilayla_decompress(raw_ptr, (size_t)file_size, e->extract_size, &out_len);
+    free(raw_owned);
     if (!decoded)
       return CRI_ERR_NG;
-    bool ok = true;
-    if (req > 0)
-    {
-      if (offset < out_len)
-      {
-        u64 n = req;
-        if (n > out_len - offset)
-          n = out_len - offset;
-        ok = guest_write_bytes(cpu, buffer, decoded + offset, (size_t)n);
-      }
-    }
-    free(decoded);
+    bool ok = cpk_copy_decoded_to_guest(cpu, decoded, out_len, offset, req, buffer);
+    if (idx != UINT32_MAX && out_len <= 0xffffffffull)
+      cpk_decode_cache_add(cpk, idx, decoded, (u32)out_len);
+    else
+      free(decoded);
     return ok ? CRI_OK : CRI_ERR_NG;
   }
 
@@ -1353,7 +1714,7 @@ static int cpk_entry_load(cpk_archive_t* cpk, const cpk_entry_t* e, u64 offset, 
     req = raw_avail;
   if (req == 0)
     return CRI_OK;
-  return load_stream_to_guest(cpu, cpk->fp, actual + offset, req, buffer) ? CRI_OK : CRI_ERR_NG;
+  return cpk_archive_slice_to_guest(cpu, cpk, actual + offset, req, buffer) ? CRI_OK : CRI_ERR_NG;
 }
 
 // ---------------------------------------------------------------------------
@@ -1924,32 +2285,58 @@ static cpk_archive_t* host_cpk_archive(void)
 static bool cpk_entry_read_host(cpk_archive_t* cpk, const cpk_entry_t* e, u8** out_data,
                                 u32* out_len)
 {
-  if (!cpk || !cpk->fp || !e || !out_data || !out_len)
+  if (!cpk || (!cpk->fp && !cpk->map) || !e || !out_data || !out_len)
     return false;
   *out_data = NULL;
   *out_len = 0;
   if (e->actual_offset >= cpk->host_size)
     return false;
+
+  const u32 idx = cpk_entry_index(cpk, e);
+  if (idx != UINT32_MAX)
+  {
+    u32 cached_len = 0;
+    const u8* cached = cpk_decode_cache_find(cpk, idx, &cached_len);
+    if (cached && cached_len > 0)
+    {
+      u8* copy = (u8*)malloc(cached_len);
+      if (!copy)
+        return false;
+      memcpy(copy, cached, cached_len);
+      *out_data = copy;
+      *out_len = cached_len;
+      return true;
+    }
+  }
+
   const u64 file_size = e->file_size;
   if (file_size < 8 || file_size > CPK_MAX_RAW_ALLOC)
     return false;
   u8 magic[8];
-  if (CPK_FSEEK(cpk->fp, e->actual_offset) != 0 || fread(magic, 1, 8, cpk->fp) != 8)
+  const u8* magic_ptr = cpk_archive_ptr(cpk, e->actual_offset, 8u);
+  if (magic_ptr)
+    memcpy(magic, magic_ptr, 8);
+  else if (!cpk_archive_read_at(cpk, e->actual_offset, magic, 8))
     return false;
   if (memcmp(magic, "CRILAYLA", 8) == 0)
   {
-    u8* raw = (u8*)malloc((size_t)file_size);
-    if (!raw)
-      return false;
-    if (CPK_FSEEK(cpk->fp, e->actual_offset) != 0 ||
-        fread(raw, 1, (size_t)file_size, cpk->fp) != file_size)
+    const u8* raw_ptr = cpk_archive_ptr(cpk, e->actual_offset, (size_t)file_size);
+    u8* raw_owned = NULL;
+    if (!raw_ptr)
     {
-      free(raw);
-      return false;
+      raw_owned = (u8*)malloc((size_t)file_size);
+      if (!raw_owned)
+        return false;
+      if (!cpk_archive_read_at(cpk, e->actual_offset, raw_owned, (size_t)file_size))
+      {
+        free(raw_owned);
+        return false;
+      }
+      raw_ptr = raw_owned;
     }
     u64 decoded_len = 0;
-    u8* decoded = crilayla_decompress(raw, (size_t)file_size, e->extract_size, &decoded_len);
-    free(raw);
+    u8* decoded = crilayla_decompress(raw_ptr, (size_t)file_size, e->extract_size, &decoded_len);
+    free(raw_owned);
     if (!decoded)
       return false;
     if (decoded_len > 0xffffffffull)
@@ -1957,8 +2344,21 @@ static bool cpk_entry_read_host(cpk_archive_t* cpk, const cpk_entry_t* e, u8** o
       free(decoded);
       return false;
     }
+    const u32 len = (u32)decoded_len;
+    if (idx != UINT32_MAX && len > 0 && len <= CPK_DECODE_CACHE_MAX_ENTRY)
+    {
+      u8* copy = (u8*)malloc(len);
+      if (copy)
+      {
+        memcpy(copy, decoded, len);
+        cpk_decode_cache_add(cpk, idx, decoded, len);
+        *out_data = copy;
+        *out_len = len;
+        return true;
+      }
+    }
     *out_data = decoded;
-    *out_len = (u32)decoded_len;
+    *out_len = len;
     return true;
   }
 
@@ -1970,7 +2370,7 @@ static bool cpk_entry_read_host(cpk_archive_t* cpk, const cpk_entry_t* e, u8** o
   u8* buf = (u8*)malloc((size_t)n);
   if (!buf)
     return false;
-  if (CPK_FSEEK(cpk->fp, e->actual_offset) != 0 || fread(buf, 1, (size_t)n, cpk->fp) != n)
+  if (!cpk_archive_read_at(cpk, e->actual_offset, buf, (size_t)n))
   {
     free(buf);
     return false;
