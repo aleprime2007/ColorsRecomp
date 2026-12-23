@@ -26,6 +26,10 @@
 #include <nmmintrin.h>
 #define COLORS_RENDER_CRC32C 1
 #endif
+#if defined(__x86_64__) && defined(__AVX2__)
+#include <immintrin.h>
+#define COLORS_RENDER_AVX2 1
+#endif
 
 extern void ppc_set_mem_write_journal(PPCMemWriteJournal fn, void* user)
     __attribute__((weak));
@@ -128,22 +132,37 @@ static inline u64 colors_render_hash_region(CPUState* ctx, u32 addr, u32 len,
     return h;
   }
   u32 i = 0;
-#ifdef COLORS_RENDER_CRC32C
-  if (len >= 32u)
+#ifdef COLORS_RENDER_AVX2
+  if (len >= 128u)
   {
-    u32 c0 = (u32)h;
-    u32 c1 = (u32)(h >> 32) ^ 0x9E3779B9u;
-    u32 c2 = (u32)(h >> 17) ^ 0x85EBCA6Bu;
-    u32 c3 = (u32)(h >> 41) ^ 0xC2B2AE35u;
+    __m256i a0 = _mm256_set1_epi64x(h ^ 0x9E3779B97F4A7C15ull);
+    __m256i a1 = _mm256_set1_epi64x(h ^ 0xC2B2AE3D27D4EB4Full);
+    __m256i a2 = _mm256_set1_epi64x(h ^ 0x165667B19E3779F9ull);
+    __m256i a3 = _mm256_set1_epi64x(h ^ 0x85EBCA77C2B2AE63ull);
+    for (; i + 128u <= len; i += 128u)
+    {
+      const __m256i v0 = _mm256_loadu_si256((const __m256i*)(p + i));
+      const __m256i v1 = _mm256_loadu_si256((const __m256i*)(p + i + 32u));
+      const __m256i v2 = _mm256_loadu_si256((const __m256i*)(p + i + 64u));
+      const __m256i v3 = _mm256_loadu_si256((const __m256i*)(p + i + 96u));
+      a0 = _mm256_xor_si256(_mm256_add_epi64(a0, v0), _mm256_srli_epi64(a0, 29));
+      a1 = _mm256_xor_si256(_mm256_add_epi64(a1, v1), _mm256_srli_epi64(a1, 29));
+      a2 = _mm256_xor_si256(_mm256_add_epi64(a2, v2), _mm256_srli_epi64(a2, 29));
+      a3 = _mm256_xor_si256(_mm256_add_epi64(a3, v3), _mm256_srli_epi64(a3, 29));
+    }
     for (; i + 32u <= len; i += 32u)
     {
-      c0 = (u32)_mm_crc32_u64(c0, colors_render_load_u64(p + i + 0u));
-      c1 = (u32)_mm_crc32_u64(c1, colors_render_load_u64(p + i + 8u));
-      c2 = (u32)_mm_crc32_u64(c2, colors_render_load_u64(p + i + 16u));
-      c3 = (u32)_mm_crc32_u64(c3, colors_render_load_u64(p + i + 24u));
+      const __m256i v = _mm256_loadu_si256((const __m256i*)(p + i));
+      a0 = _mm256_xor_si256(_mm256_add_epi64(a0, v), _mm256_srli_epi64(a0, 29));
     }
-    h = colors_render_hash_word64(h, ((u64)c0 << 32) | c1);
-    h = colors_render_hash_word64(h, ((u64)c2 << 32) | c3);
+    const __m256i m = _mm256_xor_si256(_mm256_xor_si256(a0, a1),
+                                        _mm256_xor_si256(a2, a3));
+    u64 lanes[4];
+    _mm256_storeu_si256((__m256i*)lanes, m);
+    h = colors_render_hash_word64(h, lanes[0]);
+    h = colors_render_hash_word64(h, lanes[1]);
+    h = colors_render_hash_word64(h, lanes[2]);
+    h = colors_render_hash_word64(h, lanes[3]);
     for (; i + 8u <= len; i += 8u)
       h = colors_render_hash_word64(h, colors_render_load_u64(p + i));
     for (; i + 4u <= len; i += 4u)
@@ -244,7 +263,7 @@ static bool colors_render_hash_inputs(CPUState* ctx, u64* out)
   if (shp_ptr)
   {
     const u32 size = colors_render_guest_read32(ctx, shp_ptr);
-    if (size == 0u || size > 0x400u)
+    if (size == 0u || size > 0x10000u)
       return false;
     h = colors_render_hash_word(h, size);
     h = colors_render_hash_region(ctx, shp_ptr, size, h, &ok);
@@ -314,10 +333,15 @@ typedef struct ColorsRenderRecord
 } ColorsRenderRecord;
 
 #define COLORS_RENDER_INITIAL_BUCKETS 4096u
-#define COLORS_RENDER_MAX_BUCKET_LOAD 2u
 #define COLORS_RENDER_WRITES_MAX 256u
 
-static ColorsRenderRecord** s_buckets;
+typedef struct
+{
+  u64 key;
+  ColorsRenderRecord* rec;
+} ColorsRenderSlot;
+
+static ColorsRenderSlot* s_slots;
 static u32 s_bucket_count;
 static u32 s_record_count;
 static u32 s_record_limit;
@@ -352,12 +376,11 @@ static void colors_render_hle_stats_dump(void)
 
 static bool colors_render_cache_init(void)
 {
-  if (s_buckets)
+  if (s_slots)
     return true;
   s_bucket_count = COLORS_RENDER_INITIAL_BUCKETS;
-  s_buckets = (ColorsRenderRecord**)calloc(s_bucket_count,
-                                           sizeof(*s_buckets));
-  if (!s_buckets)
+  s_slots = (ColorsRenderSlot*)calloc(s_bucket_count, sizeof(*s_slots));
+  if (!s_slots)
     return false;
   long mb = 128;
   const char* env = getenv("COLORS_RENDER_HLE_MAX_MB");
@@ -373,23 +396,21 @@ static bool colors_render_cache_init(void)
 
 static void colors_render_cache_reset(void)
 {
-  if (s_buckets)
+  if (s_slots)
   {
     for (u32 i = 0; i < s_bucket_count; ++i)
     {
-      ColorsRenderRecord* r = s_buckets[i];
-      while (r)
+      ColorsRenderRecord* r = s_slots[i].rec;
+      if (r)
       {
-        ColorsRenderRecord* next = r->next;
         free(r->gx);
         free(r->writes);
         free(r);
-        r = next;
       }
     }
-    free(s_buckets);
+    free(s_slots);
   }
-  s_buckets = NULL;
+  s_slots = NULL;
   s_bucket_count = 0;
   s_record_count = 0;
   s_total_gx_bytes = 0;
@@ -399,64 +420,74 @@ static void colors_render_cache_reset(void)
 static bool colors_render_cache_rehash(void)
 {
   const u32 new_count = s_bucket_count * 2u;
-  ColorsRenderRecord** nb = (ColorsRenderRecord**)calloc(new_count,
-                                                          sizeof(*nb));
-  if (!nb)
+  ColorsRenderSlot* ns =
+      (ColorsRenderSlot*)calloc(new_count, sizeof(*ns));
+  if (!ns)
     return false;
+  const u32 mask = new_count - 1u;
   for (u32 i = 0; i < s_bucket_count; ++i)
   {
-    ColorsRenderRecord* r = s_buckets[i];
-    while (r)
-    {
-      ColorsRenderRecord* next = r->next;
-      const u32 b = (u32)(r->key & (new_count - 1u));
-      r->next = nb[b];
-      nb[b] = r;
-      r = next;
-    }
+    ColorsRenderRecord* r = s_slots[i].rec;
+    if (!r)
+      continue;
+    u32 b = (u32)r->key & mask;
+    while (ns[b].rec)
+      b = (b + 1u) & mask;
+    ns[b].key = r->key;
+    ns[b].rec = r;
   }
-  free(s_buckets);
-  s_buckets = nb;
+  free(s_slots);
+  s_slots = ns;
   s_bucket_count = new_count;
   return true;
 }
 
 static inline ColorsRenderRecord* colors_render_lookup(u64 key)
 {
-  if (!s_buckets)
+  if (!s_slots)
     return NULL;
-  const u32 b = (u32)(key & (s_bucket_count - 1u));
-  for (ColorsRenderRecord* r = s_buckets[b]; r; r = r->next)
-    if (r->key == key)
+  const u32 mask = s_bucket_count - 1u;
+  u32 b = (u32)key & mask;
+  for (;;)
+  {
+    ColorsRenderRecord* r = s_slots[b].rec;
+    if (!r)
+      return NULL;
+    if (s_slots[b].key == key)
       return r;
-  return NULL;
+    b = (b + 1u) & mask;
+  }
 }
 
 static bool colors_render_insert(ColorsRenderRecord* rec)
 {
-  if (!s_buckets && !colors_render_cache_init())
+  if (!s_slots && !colors_render_cache_init())
     return false;
-  if (s_record_count + 1u > s_bucket_count * COLORS_RENDER_MAX_BUCKET_LOAD)
+  if ((s_record_count + 1u) * 2u > s_bucket_count)
   {
     if (!colors_render_cache_rehash())
       return false;
   }
-  const u32 b = (u32)(rec->key & (s_bucket_count - 1u));
-  rec->next = s_buckets[b];
-  s_buckets[b] = rec;
+  const u32 mask = s_bucket_count - 1u;
+  u32 b = (u32)rec->key & mask;
+  while (s_slots[b].rec)
+  {
+    if (s_slots[b].key == rec->key)
+      return false;
+    b = (b + 1u) & mask;
+  }
+  s_slots[b].key = rec->key;
+  s_slots[b].rec = rec;
   ++s_record_count;
   return true;
 }
 
 static void colors_render_poison_key(u64 key)
 {
-  if (!s_buckets && !colors_render_cache_init())
+  if (!s_slots && !colors_render_cache_init())
     return;
-  for (ColorsRenderRecord* r = colors_render_lookup(key); r; r = r->next)
-  {
-    if (r->key == key)
-      return;
-  }
+  if (colors_render_lookup(key))
+    return;
   ColorsRenderRecord* rec =
       (ColorsRenderRecord*)calloc(1, sizeof(ColorsRenderRecord));
   if (!rec)
@@ -685,14 +716,33 @@ static inline bool colors_render_replay_write(CPUState* ctx, const ColorsRenderW
     if (!dst)
       return false;
   }
-  switch (w->len)
+  if (__builtin_expect(w->len == 4u, 1))
   {
-    case 4: { u32 v; memcpy(&v, w->bytes, 4u); memcpy(dst, &v, 4u); break; }
-    case 8: { u64 v; memcpy(&v, w->bytes, 8u); memcpy(dst, &v, 8u); break; }
-    case 2: { u16 v; memcpy(&v, w->bytes, 2u); memcpy(dst, &v, 2u); break; }
-    case 1: *dst = w->bytes[0]; break;
-    default: memcpy(dst, w->bytes, w->len); break;
+    u32 v;
+    memcpy(&v, w->bytes, 4u);
+    memcpy(dst, &v, 4u);
+    return true;
   }
+  if (w->len == 8u)
+  {
+    u64 v;
+    memcpy(&v, w->bytes, 8u);
+    memcpy(dst, &v, 8u);
+    return true;
+  }
+  if (w->len == 2u)
+  {
+    u16 v;
+    memcpy(&v, w->bytes, 2u);
+    memcpy(dst, &v, 2u);
+    return true;
+  }
+  if (w->len == 1u)
+  {
+    *dst = w->bytes[0];
+    return true;
+  }
+  memcpy(dst, w->bytes, w->len);
   return true;
 }
 
@@ -708,18 +758,13 @@ int colors_render_hle_try_call(CPUState* ctx, u32 address)
   u64 key;
   if (!colors_render_hash_inputs(ctx, &key))
     return 0;
-  s_pending_key = key;
-  s_pending_lr = ctx->lr;
-  s_pending_sp = ctx->gpr[1];
-  s_pending_valid = 1;
   ColorsRenderRecord* rec = colors_render_lookup(key);
-  if (!rec)
+  if (!rec || rec->poison)
   {
-    ++s_misses;
-    return 0;
-  }
-  if (rec->poison)
-  {
+    s_pending_key = key;
+    s_pending_lr = ctx->lr;
+    s_pending_sp = ctx->gpr[1];
+    s_pending_valid = 1;
     ++s_misses;
     return 0;
   }
@@ -795,7 +840,7 @@ static void colors_render_finalize(CPUState* ctx)
     s_cap.write_count = 0;
     return;
   }
-  if (!s_buckets && !colors_render_cache_init())
+  if (!s_slots && !colors_render_cache_init())
   {
     s_cap.gx_len = 0;
     s_cap.write_count = 0;

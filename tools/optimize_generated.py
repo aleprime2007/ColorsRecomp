@@ -23,9 +23,9 @@ import re
 import shutil
 import sys
 
-CHUNK_MARKER = "// colors-opt: generated chunk transform v9"
-HEADER_MARKER = "// colors-opt: generated float conversion fast path v9"
-POST_MARKER = "// colors-opt: generated post transform v1"
+CHUNK_MARKER = "// colors-opt: generated chunk transform v10"
+HEADER_MARKER = "// colors-opt: generated float conversion fast path v10"
+POST_MARKER = "// colors-opt: generated post transform v2"
 
 FUNC_RE = re.compile(
     r"(?m)^(static void loop_[0-9A-Fa-f]+\(CPUState\* ctx\) \{|"
@@ -121,8 +121,6 @@ def _collect_entry_addresses(chunks_dir: str) -> None:
                 text, re.S):
             addr = int(m.group(1), 16)
             body = m.group(2)
-            if "ppc_fp_available_inline" in body:
-                ENTRY_ADDRESSES.add(addr)
             if ("ppc_fallback_instruction(ctx, 0x" in body or
                     "ppc_system_call_exception(ctx," in body):
                 ENTRY_ADDRESSES.add(addr + 4)
@@ -690,17 +688,18 @@ def transform_header(src: str) -> str:
     # helpers, just before the function-entry prototype list?  Actually the
     # existing layout has prototypes after helpers; locate that boundary.
     # find the line preceding helper block if marker was present
-    proto_lines = ["u64 colors_batch_current_timebase(CPUState* ctx);",
-                   "extern int colors_hle_direct_enabled;",
-                   "extern int g_batch_slow;",
-                   "int colors_render_hle_try_call(CPUState* ctx, u32 address);",
-                   "void colors_render_hle_guest_begin(CPUState* ctx, u32 address);",
-                   "void colors_render_hle_guest_end(CPUState* ctx, u32 address, bool completed);",
-                   "void colors_render_hle_poll(CPUState* ctx);",
-                   "void colors_render_hle_sync(CPUState* ctx);",
-                   "void colors_render_hle_note_write(CPUState* ctx, u32 addr, u32 len);",
-                   "void colors_render_hle_note_ptr(CPUState* ctx, const u8* p, u32 len);",
-                   "void colors_render_hle_batch_end(CPUState* ctx);"]
+    hid = '__attribute__((visibility("hidden"))) '
+    proto_lines = [hid + "u64 colors_batch_current_timebase(CPUState* ctx);",
+                   hid + "extern int colors_hle_direct_enabled;",
+                   hid + "extern int g_batch_slow;",
+                   hid + "int colors_render_hle_try_call(CPUState* ctx, u32 address);",
+                   hid + "void colors_render_hle_guest_begin(CPUState* ctx, u32 address);",
+                   hid + "void colors_render_hle_guest_end(CPUState* ctx, u32 address, bool completed);",
+                   hid + "void colors_render_hle_poll(CPUState* ctx);",
+                   hid + "void colors_render_hle_sync(CPUState* ctx);",
+                   hid + "void colors_render_hle_note_write(CPUState* ctx, u32 addr, u32 len);",
+                   hid + "void colors_render_hle_note_ptr(CPUState* ctx, const u8* p, u32 len);",
+                   hid + "void colors_render_hle_batch_end(CPUState* ctx);"]
     for fn in sorted(set(HLE_FUNCTIONS.values())):
         proto_lines.append(
             f'__attribute__((visibility("hidden"))) bool {fn}(CPUState* ctx);')
@@ -711,7 +710,7 @@ def transform_header(src: str) -> str:
 
 static inline __attribute__((always_inline)) f64 dolrecomp_f32_from_bits(u32 bits) {
     const u32 a = bits & 0x7FFFFFFFu;
-    if (__builtin_expect(a - 0x00800000u <= 0x7EFFFFFFu || a == 0u, 1))
+    if (__builtin_expect(a - 0x7F800001u > 0x003FFFFEu, 1))
         return (f64)f32_value(bits);
     return dolrecomp_f32_from_bits_slow(bits);
 }
@@ -723,8 +722,10 @@ static __attribute__((noinline)) u32 dolrecomp_f32_to_bits_slow(f64 value) {
 static inline __attribute__((always_inline)) u32 dolrecomp_f32_to_bits(f64 value) {
     const u64 bits = f64_bits(value);
     const u32 exp = (u32)((bits >> 52) & 0x7FFu);
-    if (__builtin_expect(exp > 896u || (bits & 0x7FFFFFFFFFFFFFFFull) == 0u, 1))
+    if (__builtin_expect(exp > 896u, 1))
         return (u32)(((bits >> 32) & 0xC0000000u) | ((bits >> 29) & 0x3FFFFFFFu));
+    if ((bits << 1) == 0u)
+        return (u32)((bits >> 32) & 0xC0000000u);
     return dolrecomp_f32_to_bits_slow(value);
 }
 
@@ -817,12 +818,15 @@ static __attribute__((always_inline)) inline bool dolrecomp_sp_psq_load(CPUState
     return dolrecomp_sp_psq_load_slow(ctx, fr, ea, w, gqr_index, indexed, cia);
 }
 static __attribute__((always_inline)) inline bool dolrecomp_sp_psq_store(CPUState* ctx, u8* p, u8 fr, u32 ea, bool w, u8 gqr_index, bool indexed, u32 cia) {
-    if (__builtin_expect(p != NULL && !g_mem_write_journal && !indexed && (ctx->hid2 & PPC_HID2_LSQE) != 0u, 1)) {
+    if (__builtin_expect(p != NULL, 1) && __builtin_expect(!g_mem_write_journal, 1) && !indexed && (ctx->hid2 & PPC_HID2_LSQE) != 0u) {
         const u32 gqr = ctx->gqr[gqr_index & 7u];
         if (__builtin_expect((gqr & 7u) == 0u, 1)) {
-            write_be32(p, convert_to_single_ftz(f64_bits(ctx->fpr[fr])));
-            if (!w)
-                write_be32(p + 4u, convert_to_single_ftz(f64_bits(ctx->ps1[fr])));
+            const u32 lo = convert_to_single_ftz(f64_bits(ctx->fpr[fr]));
+            if (w) write_be32(p, lo);
+            else {
+                const u32 hi = convert_to_single_ftz(f64_bits(ctx->ps1[fr]));
+                write_be64(p, ((u64)lo << 32) | (u64)hi);
+            }
             return true;
         }
     }
@@ -832,21 +836,45 @@ static __attribute__((always_inline)) inline bool dolrecomp_sp_psq_store(CPUStat
 static __attribute__((always_inline)) inline u32 dolrecomp_f32_bits(f32 v) {
     u32 b; memcpy(&b, &v, 4); return b;
 }
-static __attribute__((always_inline)) inline void dolrecomp_fprf_f32(CPUState* ctx, f32 value) {
-    const u32 bits = dolrecomp_f32_bits(value);
-    const u32 sign = bits >> 31;
+static __attribute__((always_inline)) inline void dolrecomp_fprf_f32_bits(CPUState* ctx, u32 bits) {
     const u32 exponent = (bits >> 23) & 0xFFu;
     u32 cls;
-    if (__builtin_expect(exponent - 1u < 254u, 1)) {
-        cls = 0x04u + (sign << 2);
+    if (__builtin_expect(exponent != 0u, 1)) {
+        cls = 0x04u | ((bits >> 29) & 4u);
     } else {
+        const u32 sign = bits >> 31;
         const u32 fraction = bits & 0x007FFFFFu;
-        if (exponent == 0u)
-            cls = fraction ? (sign ? 0x18u : 0x14u) : (sign ? 0x12u : 0x02u);
-        else
-            cls = fraction ? 0x11u : (sign ? 0x09u : 0x05u);
+        cls = fraction ? (sign ? 0x18u : 0x14u) : (sign ? 0x12u : 0x02u);
     }
     ctx->fpscr = (ctx->fpscr & ~(0x1Fu << 12)) | (cls << 12);
+}
+static __attribute__((always_inline)) inline void dolrecomp_fprf_f32(CPUState* ctx, f32 value) {
+    dolrecomp_fprf_f32_bits(ctx, dolrecomp_f32_bits(value));
+}
+static __attribute__((always_inline)) inline bool dolrecomp_fast_f32_bits(CPUState* ctx, f64 value, u32* out) {
+    if (__builtin_expect((ctx->fpscr & 4u) == 0u, 1)) {
+        const f32 rounded = (f32)value;
+        const u32 rb = dolrecomp_f32_bits(rounded);
+        if (__builtin_expect((rb & 0x7F800000u) != 0x7F800000u, 1)) {
+            *out = rb;
+            return true;
+        }
+        return false;
+    }
+    const u64 bits = f64_bits(value);
+    const u64 absbits = bits & 0x7FFFFFFFFFFFFFFFull;
+    if (absbits >= 0x7FF0000000000000ull)
+        return false;
+    if (absbits < 0x3810000000000000ull) {
+        *out = (u32)(bits >> 32) & 0x80000000u;
+        return true;
+    }
+    const f32 rounded = (f32)value;
+    const u32 rb = dolrecomp_f32_bits(rounded);
+    if ((rb & 0x7F800000u) == 0x7F800000u)
+        return false;
+    *out = rb;
+    return true;
 }
 static __attribute__((always_inline)) inline bool dolrecomp_fast_f32(CPUState* ctx, f64 value, f32* out) {
     if (__builtin_expect((ctx->fpscr & 4u) == 0u, 1)) {
@@ -888,11 +916,12 @@ static __attribute__((always_inline)) inline bool dolrecomp_force25_fast(f64 val
 static __attribute__((always_inline)) inline void dolrecomp_fmuls_fast(CPUState* ctx, u8 d, u8 a, u8 c) {
     f64 cv;
     if (__builtin_expect(dolrecomp_force25_fast(ctx->fpr[c], &cv), 1)) {
-        f32 r;
-        if (__builtin_expect(dolrecomp_fast_f32(ctx, ctx->fpr[a] * cv, &r), 1)) {
-            ctx->fpr[d] = (f64)r;
-            ctx->ps1[d] = (f64)r;
-            dolrecomp_fprf_f32(ctx, r);
+        u32 rb;
+        if (__builtin_expect(dolrecomp_fast_f32_bits(ctx, ctx->fpr[a] * cv, &rb), 1)) {
+            const f64 v = (f64)f32_value(rb);
+            ctx->fpr[d] = v;
+            ctx->ps1[d] = v;
+            dolrecomp_fprf_f32_bits(ctx, rb);
             ctx->fpscr &= ~(0x00060000u);
             return;
         }
@@ -900,57 +929,53 @@ static __attribute__((always_inline)) inline void dolrecomp_fmuls_fast(CPUState*
     ppc_fmuls(ctx, d, a, c);
 }
 static __attribute__((always_inline)) inline void dolrecomp_fadds_fast(CPUState* ctx, u8 d, u8 a, u8 b) {
-    f32 r;
-    if (__builtin_expect(dolrecomp_fast_f32(ctx, ctx->fpr[a] + ctx->fpr[b], &r), 1)) {
-        ctx->fpr[d] = (f64)r;
-        ctx->ps1[d] = (f64)r;
-        dolrecomp_fprf_f32(ctx, r);
-        return;
+    u32 rb;
+    if (__builtin_expect(dolrecomp_fast_f32_bits(ctx, ctx->fpr[a] + ctx->fpr[b], &rb), 1)) {
+        const f64 v = (f64)f32_value(rb);
+        ctx->fpr[d] = v; ctx->ps1[d] = v; dolrecomp_fprf_f32_bits(ctx, rb); return;
     }
     ppc_fadds(ctx, d, a, b);
 }
 static __attribute__((always_inline)) inline void dolrecomp_fsubs_fast(CPUState* ctx, u8 d, u8 a, u8 b) {
-    f32 r;
-    if (__builtin_expect(dolrecomp_fast_f32(ctx, ctx->fpr[a] - ctx->fpr[b], &r), 1)) {
-        ctx->fpr[d] = (f64)r;
-        ctx->ps1[d] = (f64)r;
-        dolrecomp_fprf_f32(ctx, r);
-        return;
+    u32 rb;
+    if (__builtin_expect(dolrecomp_fast_f32_bits(ctx, ctx->fpr[a] - ctx->fpr[b], &rb), 1)) {
+        const f64 v = (f64)f32_value(rb);
+        ctx->fpr[d] = v; ctx->ps1[d] = v; dolrecomp_fprf_f32_bits(ctx, rb); return;
     }
     ppc_fsubs(ctx, d, a, b);
 }
 static __attribute__((always_inline)) inline void dolrecomp_ps_add_fast(CPUState* ctx, u8 d, u8 a, u8 b) {
-    f32 p0, p1;
-    if (__builtin_expect(dolrecomp_fast_f32(ctx, ctx->fpr[a] + ctx->fpr[b], &p0) &&
-                         dolrecomp_fast_f32(ctx, ctx->ps1[a] + ctx->ps1[b], &p1), 1)) {
-        ctx->fpr[d] = (f64)p0; ctx->ps1[d] = (f64)p1; dolrecomp_fprf_f32(ctx, p0); return;
+    u32 rb0, rb1;
+    if (__builtin_expect(dolrecomp_fast_f32_bits(ctx, ctx->fpr[a] + ctx->fpr[b], &rb0) &&
+                         dolrecomp_fast_f32_bits(ctx, ctx->ps1[a] + ctx->ps1[b], &rb1), 1)) {
+        ctx->fpr[d] = (f64)f32_value(rb0); ctx->ps1[d] = (f64)f32_value(rb1); dolrecomp_fprf_f32_bits(ctx, rb0); return;
     }
     ppc_ps_add_op(ctx, d, a, b);
 }
 static __attribute__((always_inline)) inline void dolrecomp_ps_sub_fast(CPUState* ctx, u8 d, u8 a, u8 b) {
-    f32 p0, p1;
-    if (__builtin_expect(dolrecomp_fast_f32(ctx, ctx->fpr[a] - ctx->fpr[b], &p0) &&
-                         dolrecomp_fast_f32(ctx, ctx->ps1[a] - ctx->ps1[b], &p1), 1)) {
-        ctx->fpr[d] = (f64)p0; ctx->ps1[d] = (f64)p1; dolrecomp_fprf_f32(ctx, p0); return;
+    u32 rb0, rb1;
+    if (__builtin_expect(dolrecomp_fast_f32_bits(ctx, ctx->fpr[a] - ctx->fpr[b], &rb0) &&
+                         dolrecomp_fast_f32_bits(ctx, ctx->ps1[a] - ctx->ps1[b], &rb1), 1)) {
+        ctx->fpr[d] = (f64)f32_value(rb0); ctx->ps1[d] = (f64)f32_value(rb1); dolrecomp_fprf_f32_bits(ctx, rb0); return;
     }
     ppc_ps_sub_op(ctx, d, a, b);
 }
 static __attribute__((always_inline)) inline void dolrecomp_ps_mul_fast(CPUState* ctx, u8 d, u8 a, u8 c) {
-    f64 c0, c1; f32 p0, p1;
+    f64 c0, c1; u32 rb0, rb1;
     if (__builtin_expect(dolrecomp_force25_fast(ctx->fpr[c], &c0) &&
                          dolrecomp_force25_fast(ctx->ps1[c], &c1) &&
-                         dolrecomp_fast_f32(ctx, ctx->fpr[a] * c0, &p0) &&
-                         dolrecomp_fast_f32(ctx, ctx->ps1[a] * c1, &p1), 1)) {
-        ctx->fpr[d] = (f64)p0; ctx->ps1[d] = (f64)p1; dolrecomp_fprf_f32(ctx, p0); return;
+                         dolrecomp_fast_f32_bits(ctx, ctx->fpr[a] * c0, &rb0) &&
+                         dolrecomp_fast_f32_bits(ctx, ctx->ps1[a] * c1, &rb1), 1)) {
+        ctx->fpr[d] = (f64)f32_value(rb0); ctx->ps1[d] = (f64)f32_value(rb1); dolrecomp_fprf_f32_bits(ctx, rb0); return;
     }
     ppc_ps_mul_op(ctx, d, a, c);
 }
 static __attribute__((always_inline)) inline void dolrecomp_ps_muls0_fast(CPUState* ctx, u8 d, u8 a, u8 c) {
-    f64 c0; f32 p0, p1;
+    f64 c0; u32 rb0, rb1;
     if (__builtin_expect(dolrecomp_force25_fast(ctx->fpr[c], &c0) &&
-                         dolrecomp_fast_f32(ctx, ctx->fpr[a] * c0, &p0) &&
-                         dolrecomp_fast_f32(ctx, ctx->ps1[a] * c0, &p1), 1)) {
-        ctx->fpr[d] = (f64)p0; ctx->ps1[d] = (f64)p1; dolrecomp_fprf_f32(ctx, p0); return;
+                         dolrecomp_fast_f32_bits(ctx, ctx->fpr[a] * c0, &rb0) &&
+                         dolrecomp_fast_f32_bits(ctx, ctx->ps1[a] * c0, &rb1), 1)) {
+        ctx->fpr[d] = (f64)f32_value(rb0); ctx->ps1[d] = (f64)f32_value(rb1); dolrecomp_fprf_f32_bits(ctx, rb0); return;
     }
     ppc_ps_muls0(ctx, d, a, c);
 }
@@ -964,55 +989,53 @@ static __attribute__((always_inline)) inline void dolrecomp_ps_madd_fast(CPUStat
         const f64 q1 = fma(ctx->ps1[a], c1, b1);
         if (__builtin_expect((f64_bits(q0) & 0x1FFFFFFFull) != 0x10000000ull &&
                              (f64_bits(q1) & 0x1FFFFFFFull) != 0x10000000ull, 1)) {
-            f32 p0, p1;
-            if (__builtin_expect(dolrecomp_fast_f32(ctx, q0, &p0) &&
-                                 dolrecomp_fast_f32(ctx, q1, &p1), 1)) {
-                if (negative) { p0 = -p0; p1 = -p1; }
-                ctx->fpr[d] = (f64)p0; ctx->ps1[d] = (f64)p1; dolrecomp_fprf_f32(ctx, p0); return;
+            u32 rb0, rb1;
+            if (__builtin_expect(dolrecomp_fast_f32_bits(ctx, q0, &rb0) &&
+                                 dolrecomp_fast_f32_bits(ctx, q1, &rb1), 1)) {
+                if (negative) { rb0 ^= 0x80000000u; rb1 ^= 0x80000000u; }
+                ctx->fpr[d] = (f64)f32_value(rb0); ctx->ps1[d] = (f64)f32_value(rb1); dolrecomp_fprf_f32_bits(ctx, rb0); return;
             }
         }
     }
     ppc_ps_madd_op(ctx, d, a, c, b, subtract, negative);
 }
 static __attribute__((always_inline)) inline void dolrecomp_ps_madds0_fast(CPUState* ctx, u8 d, u8 a, u8 c, u8 b) {
-    f64 c0, c1;
-    if (__builtin_expect(dolrecomp_force25_fast(ctx->fpr[c], &c0) &&
-                         dolrecomp_force25_fast(ctx->fpr[c], &c1), 1)) {
+    f64 c0;
+    if (__builtin_expect(dolrecomp_force25_fast(ctx->fpr[c], &c0), 1)) {
         const f64 q0 = fma(ctx->fpr[a], c0, ctx->fpr[b]);
-        const f64 q1 = fma(ctx->ps1[a], c1, ctx->ps1[b]);
+        const f64 q1 = fma(ctx->ps1[a], c0, ctx->ps1[b]);
         if (__builtin_expect((f64_bits(q0) & 0x1FFFFFFFull) != 0x10000000ull &&
                              (f64_bits(q1) & 0x1FFFFFFFull) != 0x10000000ull, 1)) {
-            f32 p0, p1;
-            if (__builtin_expect(dolrecomp_fast_f32(ctx, q0, &p0) &&
-                                 dolrecomp_fast_f32(ctx, q1, &p1), 1)) {
-                ctx->fpr[d] = (f64)p0; ctx->ps1[d] = (f64)p1; dolrecomp_fprf_f32(ctx, p0); return;
+            u32 rb0, rb1;
+            if (__builtin_expect(dolrecomp_fast_f32_bits(ctx, q0, &rb0) &&
+                                 dolrecomp_fast_f32_bits(ctx, q1, &rb1), 1)) {
+                ctx->fpr[d] = (f64)f32_value(rb0); ctx->ps1[d] = (f64)f32_value(rb1); dolrecomp_fprf_f32_bits(ctx, rb0); return;
             }
         }
     }
     ppc_ps_madds0(ctx, d, a, c, b);
 }
 static __attribute__((always_inline)) inline void dolrecomp_ps_madds1_fast(CPUState* ctx, u8 d, u8 a, u8 c, u8 b) {
-    f64 c0, c1;
-    if (__builtin_expect(dolrecomp_force25_fast(ctx->ps1[c], &c0) &&
-                         dolrecomp_force25_fast(ctx->ps1[c], &c1), 1)) {
+    f64 c0;
+    if (__builtin_expect(dolrecomp_force25_fast(ctx->ps1[c], &c0), 1)) {
         const f64 q0 = fma(ctx->fpr[a], c0, ctx->fpr[b]);
-        const f64 q1 = fma(ctx->ps1[a], c1, ctx->ps1[b]);
+        const f64 q1 = fma(ctx->ps1[a], c0, ctx->ps1[b]);
         if (__builtin_expect((f64_bits(q0) & 0x1FFFFFFFull) != 0x10000000ull &&
                              (f64_bits(q1) & 0x1FFFFFFFull) != 0x10000000ull, 1)) {
-            f32 p0, p1;
-            if (__builtin_expect(dolrecomp_fast_f32(ctx, q0, &p0) &&
-                                 dolrecomp_fast_f32(ctx, q1, &p1), 1)) {
-                ctx->fpr[d] = (f64)p0; ctx->ps1[d] = (f64)p1; dolrecomp_fprf_f32(ctx, p0); return;
+            u32 rb0, rb1;
+            if (__builtin_expect(dolrecomp_fast_f32_bits(ctx, q0, &rb0) &&
+                                 dolrecomp_fast_f32_bits(ctx, q1, &rb1), 1)) {
+                ctx->fpr[d] = (f64)f32_value(rb0); ctx->ps1[d] = (f64)f32_value(rb1); dolrecomp_fprf_f32_bits(ctx, rb0); return;
             }
         }
     }
     ppc_ps_madds1(ctx, d, a, c, b);
 }
 static __attribute__((always_inline)) inline void dolrecomp_ps_sum0_fast(CPUState* ctx, u8 d, u8 a, u8 c, u8 b) {
-    f32 p0, p1;
-    if (__builtin_expect(dolrecomp_fast_f32(ctx, ctx->fpr[a] + ctx->ps1[b], &p0) &&
-                         dolrecomp_fast_f32(ctx, ctx->ps1[c], &p1), 1)) {
-        ctx->fpr[d] = (f64)p0; ctx->ps1[d] = (f64)p1; dolrecomp_fprf_f32(ctx, p0); return;
+    u32 rb0, rb1;
+    if (__builtin_expect(dolrecomp_fast_f32_bits(ctx, ctx->fpr[a] + ctx->ps1[b], &rb0) &&
+                         dolrecomp_fast_f32_bits(ctx, ctx->ps1[c], &rb1), 1)) {
+        ctx->fpr[d] = (f64)f32_value(rb0); ctx->ps1[d] = (f64)f32_value(rb1); dolrecomp_fprf_f32_bits(ctx, rb0); return;
     }
     ppc_ps_sum0(ctx, d, a, c, b);
 }
@@ -1053,7 +1076,11 @@ static inline u32 dolrecomp_ps_to_bits(f64 value) {
     if old_end < 0:
         # fallback: existing transform_header replacement ends at end marker
         old_end = end
-    return src[:start] + replacement + src[old_end:]
+    out = src[:start] + replacement + src[old_end:]
+    out = out.replace(
+        "extern unsigned dolrecomp_call_depth;",
+        '__attribute__((visibility("hidden"))) extern unsigned dolrecomp_call_depth;')
+    return out
 
 
 def _transform_chunk_file(path: str) -> int:
@@ -1065,6 +1092,36 @@ def _transform_chunk_file(path: str) -> int:
     return 0
 
 
+
+def _apply_r1_cache(src: str) -> str:
+    src = src.replace('ctx->gpr[1]', '_r1')
+    src = src.replace(
+        's64 _dc = ctx->downcount;',
+        's64 _dc = ctx->downcount;\n    u32 _r1 = ctx->gpr[1];')
+    src = re.sub(
+        r'(ppc_fallback_instruction\(ctx, [^\n]+;)\n',
+        r'\1\n    _r1 = ctx->gpr[1];\n', src)
+    src = re.sub(
+        r'(?m)^([ \t]*)(loop_[0-9A-Fa-f]+\(ctx\);)$',
+        r'\1\2\n\1_r1 = ctx->gpr[1];', src)
+    src = re.sub(
+        r'(?m)^([ \t]*)(func_[0-9A-F]{8}\(ctx\);)$',
+        r'\1\2\n\1_r1 = ctx->gpr[1];', src)
+    src = re.sub(
+        r'(?m)^([ \t]*)(const bool _hok = colors_hle_[^\n]+;)$',
+        r'\1\2\n\1_r1 = ctx->gpr[1];', src)
+    src = re.sub(
+        r'(?m)^(\s*)ctx->downcount = _dc;$',
+        r'\1ctx->gpr[1] = _r1;\n\1ctx->downcount = _dc;', src)
+    src = src.replace(
+        '{ ctx->cr = _cr; ctx->downcount = _dc; return; }',
+        '{ ctx->cr = _cr; ctx->gpr[1] = _r1; ctx->downcount = _dc; return; }')
+    src = src.replace(
+        '{ ctx->downcount = _dc; return; }',
+        '{ ctx->gpr[1] = _r1; ctx->downcount = _dc; return; }')
+    return src
+
+
 def _post_transform_file(path: str) -> None:
     src = open(path, "r", encoding="utf-8", errors="surrogateescape").read()
     if POST_MARKER in src or "s64 _dc = ctx->downcount;" not in src:
@@ -1073,6 +1130,7 @@ def _post_transform_file(path: str) -> None:
     new = _apply_fast_fp(new)
     new = _hoist_fp_availability(new)
     new = _apply_cr_cache(new)
+    new = _apply_r1_cache(new)
     idx = new.find("\n")
     if idx >= 0:
         new = new[:idx + 1] + POST_MARKER + "\n" + new[idx + 1:]
