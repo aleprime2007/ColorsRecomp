@@ -1,4 +1,5 @@
 #include "moderngekko/runtime.hpp"
+#include "moderngekko/game_id.hpp"
 
 #include "AudioCommon/AudioCommon.h"
 #include "Common/Config/Config.h"
@@ -147,7 +148,7 @@ PowerPC::CPUCore SelectCPUCore() {
 // Colors is the in-tree target; other titles can set COLORS_IDLE_PC (hex or
 // decimal, 0 disables) without a rebuild.
 u32 DefaultIdlePcForGame(const std::string &game_id) {
-  if (game_id == "SNCE8P")
+  if (moderngekko::IsSonicColorsDiscId(game_id))
     return 0x803EBF50u;
   return 0;
 }
@@ -1210,7 +1211,7 @@ RuntimeRunResult Runtime::Run() {
                          "Dolphin could not boot sys/main.dol"}};
   }
   m_impl->booted = true;
-  if (m_impl->metadata.disc_id == "SNCE8P" &&
+  if (moderngekko::IsSonicColorsDiscId(m_impl->metadata.disc_id) &&
       Colors60FpsEnabled(m_impl->config.enable_60fps)) {
     Core::System *system = &Core::System::GetInstance();
     // vi_end_field_event runs on the CPU thread at the end of every VI field,
@@ -1225,7 +1226,8 @@ RuntimeRunResult Runtime::Run() {
           PowerPC::MMU::HostWrite<u8>(guard, 1, address);
       }
     });
-    std::fprintf(stderr, "[cheat] 60 fps Action Replay code enabled (SNCE8P)\n");
+    std::fprintf(stderr, "[cheat] 60 fps Action Replay code enabled (%s)\n",
+                 m_impl->metadata.disc_id.c_str());
   }
   // The emu thread calls Pad::LoadConfig() while booting, which replaces every
   // pad expression (and clears the empty pads) after Create() seeded the SDL

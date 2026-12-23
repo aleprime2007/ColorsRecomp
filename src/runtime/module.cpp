@@ -1,8 +1,10 @@
 #include "moderngekko/module.h"
+#include "moderngekko/game_id.hpp"
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
+#include <string_view>
 
 static bool ranges_are_valid(const ModernGekkoRange* ranges, uint32_t count)
 {
@@ -85,7 +87,9 @@ ModernGekkoModuleStatus moderngekko_validate_module(
         return MODERNGEKKO_MODULE_INVALID_GAME_ID;
     }
     if (requirements->game_id != NULL &&
-        strcmp(descriptor->game_id, requirements->game_id) != 0)
+        !moderngekko::GameIdsMatch(
+            std::string_view(descriptor->game_id),
+            std::string_view(requirements->game_id)))
     {
         return MODERNGEKKO_MODULE_GAME_ID_MISMATCH;
     }

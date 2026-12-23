@@ -2,6 +2,7 @@
 #include "frontend_config.hpp"
 #include "dol_patch.hpp"
 #include "moderngekko/game.hpp"
+#include "moderngekko/game_id.hpp"
 #include "moderngekko/runtime.hpp"
 #include "netplay_session.hpp"
 
@@ -130,6 +131,32 @@ std::string LibrarySuffix() {
 #else
   return ".so";
 #endif
+}
+
+bool IsAcceptedDiscId(const std::string &disc_id) {
+#ifdef MODERNGEKKO_REQUIRED_DISC_ID
+  return moderngekko::GameIdsMatch(disc_id, MODERNGEKKO_REQUIRED_DISC_ID);
+#else
+  (void)disc_id;
+  return true;
+#endif
+}
+
+std::vector<std::string> ModuleGameIdsFor(const std::string &disc_id) {
+  std::vector<std::string> ids;
+  const auto add = [&](const std::string &id) {
+    for (const auto &existing : ids)
+      if (existing == id)
+        return;
+    ids.push_back(id);
+  };
+  add(disc_id);
+  if (moderngekko::IsSonicColorsDiscId(disc_id)) {
+    add("SNCE8P");
+    add("SNCP8P");
+    add("SNCJ8P");
+  }
+  return ids;
 }
 
 std::filesystem::path ExecutableDirectory(const char *argv0) {
@@ -363,10 +390,12 @@ int RunMain(int argc, char **argv) {
   }
 
 #ifdef MODERNGEKKO_REQUIRED_DISC_ID
-  if (inspected.metadata->disc_id != MODERNGEKKO_REQUIRED_DISC_ID) {
+  if (!IsAcceptedDiscId(inspected.metadata->disc_id)) {
     std::cerr << "unsupported disc ID: expected "
-              << MODERNGEKKO_REQUIRED_DISC_ID << ", got "
-              << inspected.metadata->disc_id << '\n';
+              << MODERNGEKKO_REQUIRED_DISC_ID;
+    if (moderngekko::IsSonicColorsDiscId(MODERNGEKKO_REQUIRED_DISC_ID))
+      std::cerr << " (or SNCE8P/SNCP8P/SNCJ8P)";
+    std::cerr << ", got " << inspected.metadata->disc_id << '\n';
     return 2;
   }
 #endif
@@ -388,15 +417,22 @@ int RunMain(int argc, char **argv) {
     if (const char *env = std::getenv("STATICRECOMP_MODULE"))
       module_path = env;
     else {
-      const std::string module_name =
-          "g" + inspected.metadata->disc_id + "_recomp" + LibrarySuffix();
-      const auto bundled = executable_directory / module_name;
-      const auto user_module =
-          config.user_directory / "StaticRecompModules" / module_name;
-      if (std::filesystem::is_regular_file(bundled))
-        module_path = bundled;
-      else if (std::filesystem::is_regular_file(user_module))
-        module_path = user_module;
+      for (const std::string &module_id :
+           ModuleGameIdsFor(inspected.metadata->disc_id)) {
+        const std::string module_name =
+            "g" + module_id + "_recomp" + LibrarySuffix();
+        const auto bundled = executable_directory / module_name;
+        if (std::filesystem::is_regular_file(bundled)) {
+          module_path = bundled;
+          break;
+        }
+        const auto user_module =
+            config.user_directory / "StaticRecompModules" / module_name;
+        if (std::filesystem::is_regular_file(user_module)) {
+          module_path = user_module;
+          break;
+        }
+      }
     }
   }
   if (!module_path.empty())

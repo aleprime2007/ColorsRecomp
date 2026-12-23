@@ -2,6 +2,7 @@
 #include "dol_patch.hpp"
 #include "launcher_savestates.hpp"
 #include "moderngekko/game.hpp"
+#include "moderngekko/game_id.hpp"
 #include "netplay_session.hpp"
 
 #include "DiscIO/DiscExtractor.h"
@@ -81,11 +82,24 @@ struct ControllerOption
   std::string device;
 };
 
+bool IsAcceptedDiscId(std::string_view disc_id)
+{
+#ifdef MODERNGEKKO_REQUIRED_DISC_ID
+  return moderngekko::GameIdsMatch(disc_id, MODERNGEKKO_REQUIRED_DISC_ID);
+#else
+  (void)disc_id;
+  return true;
+#endif
+}
+
 std::string RequiredGameError(const moderngekko::GameMetadata& metadata)
 {
 #ifdef MODERNGEKKO_REQUIRED_DISC_ID
-  if (metadata.disc_id != MODERNGEKKO_REQUIRED_DISC_ID)
+  if (!IsAcceptedDiscId(metadata.disc_id)) {
+    if (moderngekko::IsSonicColorsDiscId(MODERNGEKKO_REQUIRED_DISC_ID))
+      return "expected disc ID SNCE8P, SNCP8P or SNCJ8P, found " + metadata.disc_id;
     return "expected disc ID " MODERNGEKKO_REQUIRED_DISC_ID ", found " + metadata.disc_id;
+  }
 #endif
 #ifdef MODERNGEKKO_REQUIRED_DOL_SHA256
   if (metadata.dol_sha256 != MODERNGEKKO_REQUIRED_DOL_SHA256)
@@ -319,7 +333,7 @@ std::optional<fs::path> PrepareDisc(const fs::path& image, const fs::path& user_
   }
   const std::string source_id = source->GetGameID(source->GetGamePartition());
 #ifdef MODERNGEKKO_REQUIRED_DISC_ID
-  if (source_id == MODERNGEKKO_REQUIRED_DISC_ID)
+  if (IsAcceptedDiscId(source_id))
     return image;
 #endif
 #if defined(MODERNGEKKO_DISC_PREPARER_FILENAME) && \
@@ -403,9 +417,12 @@ bool ExtractDisc(const fs::path& image, const fs::path& user_directory,
   if (disc_id.size() != 6)
     return fail("the selected image has an invalid disc ID");
 #ifdef MODERNGEKKO_REQUIRED_DISC_ID
-  if (disc_id != MODERNGEKKO_REQUIRED_DISC_ID)
-    return fail("this frontend requires disc ID " MODERNGEKKO_REQUIRED_DISC_ID "; selected " +
-                disc_id);
+  if (!IsAcceptedDiscId(disc_id))
+    return fail(std::string("this frontend requires disc ID ") +
+                (moderngekko::IsSonicColorsDiscId(MODERNGEKKO_REQUIRED_DISC_ID)
+                     ? "SNCE8P, SNCP8P or SNCJ8P"
+                     : MODERNGEKKO_REQUIRED_DISC_ID) +
+                "; selected " + disc_id);
 #endif
 #ifdef MODERNGEKKO_PORTABLE_DEFAULT_GAME
   const fs::path games_directory = release_directory;

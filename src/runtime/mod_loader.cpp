@@ -1,4 +1,5 @@
 #include "moderngekko/mod_loader.hpp"
+#include "moderngekko/game_id.hpp"
 
 #if defined(MODERNGEKKO_ENABLE_DYNAMIC_MODULES)
 #include "Common/DynamicLibrary.h"
@@ -231,7 +232,7 @@ ModLoadReport ModManager::Load(const std::vector<ModSource> &sources,
              desc->cpu_state_size != sizeof(CPUState))
       issue(mod->source, "CPU ABI mismatch");
     else if (!std::memchr(desc->game_id, '\0', sizeof(desc->game_id)) ||
-             game_id != desc->game_id)
+             !moderngekko::GameIdsMatch(std::string_view(desc->game_id), game_id))
       issue(mod->source, "target game ID mismatch");
     else if (!ValidName(desc->id))
       issue(mod->source, "invalid mod ID");
