@@ -263,17 +263,51 @@ if(NOT COLORS_RUNTIME_ONLY)
         endif()
     endfunction()
 
-    colors_stage_generated("${COLORS_GENERATED_DIR}/generated.h"
-                           "${COLORS_MODULE_STAGE_DIR}/generated.h")
     colors_stage_generated("${COLORS_GENERATED_DIR}/generated_smc.txt"
                            "${COLORS_MODULE_STAGE_DIR}/generated_smc.txt")
-    colors_stage_generated("${COLORS_GENERATED_DIR}/chunks"
-                           "${COLORS_MODULE_STAGE_DIR}/chunks")
     colors_stage_generated("${COLORS_GAME_DOL}"
                            "${COLORS_MODULE_STAGE_DIR}/main.dol")
+    # generated.h and chunks are staged as writable copies and run through
+    # tools/optimize_generated.py (see the script for the rewrites).  Keeping
+    # the transform tracked here means it survives a clean build without
+    # depending on edits to the ignored DolRecomp output directory.
+    find_program(COLORS_PYTHON3 NAMES python3 REQUIRED)
+    execute_process(
+        COMMAND "${COLORS_PYTHON3}" "${CMAKE_SOURCE_DIR}/tools/optimize_generated.py"
+                "${COLORS_GENERATED_DIR}" "${COLORS_MODULE_STAGE_DIR}"
+        RESULT_VARIABLE _colors_optimize_result)
+    if(NOT _colors_optimize_result EQUAL 0)
+        message(FATAL_ERROR "tools/optimize_generated.py failed")
+    endif()
     if(EXISTS "${COLORS_GENERATED_DIR}/generated.c")
         colors_stage_generated("${COLORS_GENERATED_DIR}/generated.c"
                                "${COLORS_MODULE_STAGE_DIR}/generated.c")
+    endif()
+
+    # The generated chunks are very large straight-line functions.  Clang
+    # compiles them several times faster than GCC and produces modestly faster
+    # code for this pattern; fall back to the host compiler when unavailable.
+    set(COLORS_MODULE_COMPILER "" CACHE STRING
+        "C compiler used for the recompiled game module (default: clang if present)")
+    if(NOT COLORS_MODULE_COMPILER)
+        find_program(COLORS_MODULE_CLANG NAMES clang)
+        if(COLORS_MODULE_CLANG)
+            set(COLORS_MODULE_COMPILER "${COLORS_MODULE_CLANG}")
+        else()
+            set(COLORS_MODULE_COMPILER "${CMAKE_C_COMPILER}")
+        endif()
+    endif()
+    if(EXISTS "${COLORS_MODULE_BUILD_DIR}/CMakeCache.txt")
+        file(STRINGS "${COLORS_MODULE_BUILD_DIR}/CMakeCache.txt"
+             _colors_mod_compiler_line REGEX "^CMAKE_C_COMPILER:(FILEPATH|STRING)=")
+        if(_colors_mod_compiler_line)
+            string(REGEX REPLACE "^CMAKE_C_COMPILER:[A-Z]+=" ""
+                   _colors_mod_cached_compiler "${_colors_mod_compiler_line}")
+            if(NOT "${_colors_mod_cached_compiler}" STREQUAL "${COLORS_MODULE_COMPILER}")
+                message(STATUS "ColorsRecomp: module compiler changed; resetting module build dir")
+                file(REMOVE_RECURSE "${COLORS_MODULE_BUILD_DIR}")
+            endif()
+        endif()
     endif()
 
     # Optimization flags for the module.  The template pins FP semantics
@@ -295,10 +329,11 @@ if(NOT COLORS_RUNTIME_ONLY)
         -DCOLORS_BATCH_SOURCE=${CMAKE_SOURCE_DIR}/src/module/batch_dispatch.c
         -DCOLORS_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/cpk_hle.c
         -DCOLORS_AUDIO_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/audio_hle.c
+        -DCOLORS_RENDER_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/render_hle.c
         -DCOLORS_MODULE_TARGET=${COLORS_MODULE_NAME})
-    if(CMAKE_C_COMPILER)
+    if(COLORS_MODULE_COMPILER)
         list(APPEND COLORS_MODULE_CONFIGURE_ARGS
-            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER})
+            -DCMAKE_C_COMPILER=${COLORS_MODULE_COMPILER})
     endif()
     if(COLORS_MODULE_EXTRA_C_FLAGS)
         list(APPEND COLORS_MODULE_CONFIGURE_ARGS

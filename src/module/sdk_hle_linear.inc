@@ -2,7 +2,7 @@
 // Each handler mirrors the corresponding statically recompiled guest
 // function body with direct GX FIFO fast-path stores and one dispatch.
 
-static bool colors_hle_lin_8036d640(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036d640(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036D640: lwz     r8, 0(r4)
@@ -130,7 +130,7 @@ static bool colors_hle_lin_8036d640(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036ee60(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036ee60(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036EE60: lis     r5, -13311
@@ -185,7 +185,7 @@ static bool colors_hle_lin_8036ee60(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_803690e0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_803690e0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 803690E0: lwz     r5, -888(r2)
@@ -253,7 +253,7 @@ static bool colors_hle_lin_803690e0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80369a90(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80369a90(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 80369A90: lwz     r4, -888(r2)
@@ -303,140 +303,50 @@ static bool colors_hle_lin_80369a90(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_805a7f30(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_805a7f30(CPUState* cpu)
 {
   CPUState* ctx = cpu;
-    // 805A7F30: lis     r10, -13311
-    ctx->gpr[10] = ((u32)(s32)(-13311) << 16);
-
-    // 805A7F34: li      r11, 97
-    ctx->gpr[11] = (u32)(s32)(97);
-
-    // 805A7F38: stb     r11, -32768(r10)
-    {
-        u32 ea = ctx->gpr[10] + (u32)(s32)(-32768);
-        colors_hle_lin_write8(ctx, ea, (u8)ctx->gpr[11]);
-    }
-
-    // 805A7F3C: rlwinm r12, r3, 1, 0, 30
-    {
-        ctx->gpr[12] = dolrecomp_rotl32(ctx->gpr[3], 1u) & 0xFFFFFFFEu;
-    }
-
-    // 805A7F40: lis     r3, -508
-    ctx->gpr[3] = ((u32)(s32)(-508) << 16);
-
-    // 805A7F44: addi    r4, r4, -1
-    ctx->gpr[4] = ctx->gpr[4] + (u32)(s32)(-1);
-
-    // 805A7F48: addi    r0, r3, -1
-    ctx->gpr[0] = ctx->gpr[3] + (u32)(s32)(-1);
-
-    // 805A7F4C: stw     r0, -32768(r10)
-    {
-        u32 ea = ctx->gpr[10] + (u32)(s32)(-32768);
-        colors_hle_lin_write32(ctx, ea, (u32)ctx->gpr[0]);
-    }
-
-    // 805A7F50: rlwinm r3, r5, 16, 8, 15
-    {
-        ctx->gpr[3] = dolrecomp_rotl32(ctx->gpr[5], 16u) & 0x00FF0000u;
-    }
-
-    // 805A7F54: rlwinm r5, r6, 17, 7, 14
-    {
-        ctx->gpr[5] = dolrecomp_rotl32(ctx->gpr[6], 17u) & 0x01FE0000u;
-    }
-
-    // 805A7F58: or   r4, r4, r3
-    {
-        ctx->gpr[4] = ctx->gpr[4] | ctx->gpr[3];
-    }
-
-    // 805A7F5C: addi    r0, r12, 48
-    ctx->gpr[0] = ctx->gpr[12] + (u32)(s32)(48);
-
-    // 805A7F60: rlwinm r3, r0, 24, 0, 7
-    {
-        ctx->gpr[3] = dolrecomp_rotl32(ctx->gpr[0], 24u) & 0xFF000000u;
-    }
-
-    // 805A7F64: stb     r11, -32768(r10)
-    {
-        u32 ea = ctx->gpr[10] + (u32)(s32)(-32768);
-        colors_hle_lin_write8(ctx, ea, (u8)ctx->gpr[11]);
-    }
-
-    // 805A7F68: or   r4, r5, r4
-    {
-        ctx->gpr[4] = ctx->gpr[5] | ctx->gpr[4];
-    }
-
-    // 805A7F6C: addi    r0, r12, 49
-    ctx->gpr[0] = ctx->gpr[12] + (u32)(s32)(49);
-
-    // 805A7F70: or   r3, r4, r3
-    {
-        ctx->gpr[3] = ctx->gpr[4] | ctx->gpr[3];
-    }
-
-    // 805A7F74: stw     r3, -32768(r10)
-    {
-        u32 ea = ctx->gpr[10] + (u32)(s32)(-32768);
-        colors_hle_lin_write32(ctx, ea, (u32)ctx->gpr[3]);
-    }
-
-    // 805A7F78: addi    r4, r7, -1
-    ctx->gpr[4] = ctx->gpr[7] + (u32)(s32)(-1);
-
-    // 805A7F7C: rlwinm r5, r9, 17, 7, 14
-    {
-        ctx->gpr[5] = dolrecomp_rotl32(ctx->gpr[9], 17u) & 0x01FE0000u;
-    }
-
-    // 805A7F80: rlwinm r3, r8, 16, 8, 15
-    {
-        ctx->gpr[3] = dolrecomp_rotl32(ctx->gpr[8], 16u) & 0x00FF0000u;
-    }
-
-    // 805A7F84: stb     r11, -32768(r10)
-    {
-        u32 ea = ctx->gpr[10] + (u32)(s32)(-32768);
-        colors_hle_lin_write8(ctx, ea, (u8)ctx->gpr[11]);
-    }
-
-    // 805A7F88: or   r3, r4, r3
-    {
-        ctx->gpr[3] = ctx->gpr[4] | ctx->gpr[3];
-    }
-
-    // 805A7F8C: rlwinm r0, r0, 24, 0, 7
-    {
-        ctx->gpr[0] = dolrecomp_rotl32(ctx->gpr[0], 24u) & 0xFF000000u;
-    }
-
-    // 805A7F90: or   r3, r5, r3
-    {
-        ctx->gpr[3] = ctx->gpr[5] | ctx->gpr[3];
-    }
-
-    // 805A7F94: or   r0, r3, r0
-    {
-        ctx->gpr[0] = ctx->gpr[3] | ctx->gpr[0];
-    }
-
-    // 805A7F98: stw     r0, -32768(r10)
-    {
-        u32 ea = ctx->gpr[10] + (u32)(s32)(-32768);
-        colors_hle_lin_write32(ctx, ea, (u32)ctx->gpr[0]);
-    }
-
+  if (!g_batch_gx)
+    return false;
+  const u32 a3 = ctx->gpr[3], a4 = ctx->gpr[4], a5 = ctx->gpr[5];
+  const u32 a6 = ctx->gpr[6], a7 = ctx->gpr[7], a8 = ctx->gpr[8], a9 = ctx->gpr[9];
+  const u32 r12 = a3 << 1;
+  // Three GX (0x61) 32-bit packet words built from the packed vertex fields.
+  const u32 w0 = 0xFE03FFFFu;
+  const u32 r4_1 = a4 - 1u;
+  const u32 r3_5 = (a5 << 16) & 0x00FF0000u;
+  const u32 r5_6 = dolrecomp_rotl32(a6, 17u) & 0x01FE0000u;
+  const u32 r4_3 = (r4_1 | r3_5) | r5_6;
+  const u32 r3_hi48 = dolrecomp_rotl32(r12 + 48u, 24u) & 0xFF000000u;
+  const u32 w1 = r4_3 | r3_hi48;
+  const u32 r4_7 = a7 - 1u;
+  const u32 r5_9 = dolrecomp_rotl32(a9, 17u) & 0x01FE0000u;
+  const u32 r3_8 = (a8 << 16) & 0x00FF0000u;
+  const u32 r3_10 = r4_7 | r3_8;
+  const u32 r3_11 = r5_9 | r3_10;
+  const u32 r0_hi49 = dolrecomp_rotl32(r12 + 49u, 24u) & 0xFF000000u;
+  const u32 w2 = r3_11 | r0_hi49;
+  u8 stream[15];
+  stream[0] = 0x61u;
+  colors_store_be32(stream + 1u, w0);
+  stream[5] = 0x61u;
+  colors_store_be32(stream + 6u, w1);
+  stream[10] = 0x61u;
+  colors_store_be32(stream + 11u, w2);
+  colors_hle_gx_stage_bytes(ctx, stream, 15u);
+  ctx->gpr[0] = w2;
+  ctx->gpr[3] = r3_11;
+  ctx->gpr[4] = r4_7;
+  ctx->gpr[5] = r5_9;
+  ctx->gpr[10] = 0xCC010000u;
+  ctx->gpr[11] = 97u;
+  ctx->gpr[12] = r12 & 0xFFFFFFFEu;
   ctx->downcount -= 28;
   ctx->pc = ctx->lr & ~3u;
   return true;
 }
 
-static bool colors_hle_lin_8036dfd0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036dfd0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036DFD0: lwz     r10, -888(r2)
@@ -547,7 +457,7 @@ static bool colors_hle_lin_8036dfd0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036e0c0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036e0c0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036E0C0: lwz     r7, -888(r2)
@@ -612,7 +522,7 @@ static bool colors_hle_lin_8036e0c0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036f260(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036f260(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036F260: lis     r6, -13311
@@ -662,7 +572,7 @@ static bool colors_hle_lin_8036f260(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036e080(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036e080(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036E080: lwz     r9, -888(r2)
@@ -733,7 +643,7 @@ static bool colors_hle_lin_8036e080(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036bce0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036bce0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036BCE0: lwz     r4, -888(r2)
@@ -783,7 +693,7 @@ static bool colors_hle_lin_8036bce0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036a8b0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036a8b0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036A8B0: lwz     r9, -888(r2)
@@ -867,7 +777,7 @@ static bool colors_hle_lin_8036a8b0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036d540(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036d540(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036D540: lwz     r11, -888(r2)
@@ -957,7 +867,7 @@ static bool colors_hle_lin_8036d540(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036d380(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036d380(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036D380: lwz     r4, -888(r2)
@@ -1004,7 +914,7 @@ static bool colors_hle_lin_8036d380(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036d500(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036d500(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036D500: lwz     r11, -888(r2)
@@ -1094,7 +1004,7 @@ static bool colors_hle_lin_8036d500(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036a920(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036a920(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036A920: lwz     r7, -888(r2)
@@ -1174,7 +1084,7 @@ static bool colors_hle_lin_8036a920(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036a8f0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036a8f0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036A8F0: lwz     r4, -888(r2)
@@ -1232,7 +1142,7 @@ static bool colors_hle_lin_8036a8f0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036ef30(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036ef30(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036EF30: lwz     r4, -888(r2)
@@ -1279,7 +1189,7 @@ static bool colors_hle_lin_8036ef30(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036db00(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036db00(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036DB00: lwz     r4, -888(r2)
@@ -1329,7 +1239,7 @@ static bool colors_hle_lin_8036db00(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036d810(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036d810(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036D810: lwz     r9, -888(r2)
@@ -1413,7 +1323,7 @@ static bool colors_hle_lin_8036d810(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036ee10(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036ee10(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -1538,7 +1448,7 @@ static bool colors_hle_lin_8036ee10(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036d8d0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036d8d0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036D8D0: lis     r8, -13311
@@ -1612,7 +1522,7 @@ static bool colors_hle_lin_8036d8d0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80191f1c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80191f1c(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -1650,44 +1560,28 @@ static bool colors_hle_lin_80191f1c(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036b920(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036b920(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
     return false;
-    // 8036B920: fneg    f4, f1
-    ctx->fpr[4] = dolrecomp_f64_from_bits(dolrecomp_f64_to_bits(ctx->fpr[1]) ^ 0x8000000000000000ull);
-
-    // 8036B924: fneg    f1, f2
-    ctx->fpr[1] = dolrecomp_f64_from_bits(dolrecomp_f64_to_bits(ctx->fpr[2]) ^ 0x8000000000000000ull);
-
-    // 8036B928: fneg    f0, f3
-    ctx->fpr[0] = dolrecomp_f64_from_bits(dolrecomp_f64_to_bits(ctx->fpr[3]) ^ 0x8000000000000000ull);
-
-    // 8036B92C: stfs     f4, 52(r3)
-    {
-        u32 ea = ctx->gpr[3] + (u32)(s32)(52);
-        colors_hle_lin_write32(ctx, ea, dolrecomp_f32_to_bits(ctx->fpr[4]));
-    }
-
-    // 8036B930: stfs     f1, 56(r3)
-    {
-        u32 ea = ctx->gpr[3] + (u32)(s32)(56);
-        colors_hle_lin_write32(ctx, ea, dolrecomp_f32_to_bits(ctx->fpr[1]));
-    }
-
-    // 8036B934: stfs     f0, 60(r3)
-    {
-        u32 ea = ctx->gpr[3] + (u32)(s32)(60);
-        colors_hle_lin_write32(ctx, ea, dolrecomp_f32_to_bits(ctx->fpr[0]));
-    }
-
-  ctx->downcount -= 0;
+  u8* dst = colors_guest_ptr(ctx, ctx->gpr[3] + 52u, 12u);
+  if (!dst)
+    return false;
+  const f64 n4 = f64_value(f64_bits(ctx->fpr[1]) ^ 0x8000000000000000ull);
+  const f64 n1 = f64_value(f64_bits(ctx->fpr[2]) ^ 0x8000000000000000ull);
+  const f64 n0 = f64_value(f64_bits(ctx->fpr[3]) ^ 0x8000000000000000ull);
+  ctx->fpr[4] = n4;
+  ctx->fpr[1] = n1;
+  ctx->fpr[0] = n0;
+  write_be32(dst + 0u, colors_f32_to_bits_guest(n4));
+  write_be32(dst + 4u, colors_f32_to_bits_guest(n1));
+  write_be32(dst + 8u, colors_f32_to_bits_guest(n0));
   ctx->pc = ctx->lr & ~3u;
   return true;
 }
 
-static bool colors_hle_lin_80348b30(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80348b30(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -1747,7 +1641,7 @@ static bool colors_hle_lin_80348b30(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036b940(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036b940(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -1808,7 +1702,7 @@ static bool colors_hle_lin_8036b940(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_800197b4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_800197b4(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -1868,7 +1762,7 @@ static bool colors_hle_lin_800197b4(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_805c0240(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_805c0240(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -1996,7 +1890,7 @@ static bool colors_hle_lin_805c0240(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_803488a0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_803488a0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -2112,7 +2006,7 @@ static bool colors_hle_lin_803488a0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_805a82a0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_805a82a0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 805A82A0: lis     r5, -13311
@@ -2275,7 +2169,7 @@ static bool colors_hle_lin_805a82a0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_805c02a0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_805c02a0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -2433,7 +2327,7 @@ static bool colors_hle_lin_805c02a0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_805e3a6c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_805e3a6c(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -2477,7 +2371,7 @@ static bool colors_hle_lin_805e3a6c(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_805e3a88(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_805e3a88(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -2521,7 +2415,7 @@ static bool colors_hle_lin_805e3a88(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036b900(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036b900(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -2573,7 +2467,7 @@ static bool colors_hle_lin_8036b900(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036ba80(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036ba80(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036BA80: lwz     r0, 0(r4)
@@ -2593,7 +2487,7 @@ static bool colors_hle_lin_8036ba80(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036baa0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036baa0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -2786,7 +2680,7 @@ static bool colors_hle_lin_8036baa0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80348b60(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80348b60(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -2846,7 +2740,7 @@ static bool colors_hle_lin_80348b60(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80047784(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80047784(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -2912,7 +2806,7 @@ static bool colors_hle_lin_80047784(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036eef0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036eef0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036EEF0: rlwinm r0, r4, 2, 0, 29
@@ -2978,7 +2872,7 @@ static bool colors_hle_lin_8036eef0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_805e3b4c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_805e3b4c(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -3002,7 +2896,7 @@ static bool colors_hle_lin_805e3b4c(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80462b0c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80462b0c(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 80462B0C: lis     r4, -32646
@@ -3043,7 +2937,7 @@ static bool colors_hle_lin_80462b0c(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8053e5ac(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8053e5ac(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8053E5AC: lis     r5, -32645
@@ -3096,7 +2990,7 @@ static bool colors_hle_lin_8053e5ac(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036d430(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036d430(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036D430: lis     r4, -13311
@@ -3143,7 +3037,7 @@ static bool colors_hle_lin_8036d430(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80027d6c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80027d6c(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -3203,7 +3097,7 @@ static bool colors_hle_lin_80027d6c(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8005e448(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8005e448(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8005E448: lwz     r5, 4(r3)
@@ -3238,7 +3132,7 @@ static bool colors_hle_lin_8005e448(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8005e430(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8005e430(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8005E430: lwz     r5, 4(r3)
@@ -3273,7 +3167,7 @@ static bool colors_hle_lin_8005e430(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8005e5dc(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8005e5dc(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8005E5DC: lwz     r5, 1220(r3)
@@ -3315,7 +3209,7 @@ static bool colors_hle_lin_8005e5dc(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80454018(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80454018(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 80454018: lwz     r0, 4(r3)
@@ -3355,7 +3249,7 @@ static bool colors_hle_lin_80454018(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8003c0e4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8003c0e4(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -3415,7 +3309,7 @@ static bool colors_hle_lin_8003c0e4(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8005e460(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8005e460(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8005E460: lwz     r5, 4(r3)
@@ -3446,7 +3340,7 @@ static bool colors_hle_lin_8005e460(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036a140(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036a140(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036A140: li      r0, 1
@@ -3490,7 +3384,7 @@ static bool colors_hle_lin_8036a140(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8004ceb0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8004ceb0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8004CEB0: lwz     r3, 12(r3)
@@ -3516,7 +3410,7 @@ static bool colors_hle_lin_8004ceb0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80365f80(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80365f80(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 80365F80: lis     r3, -13312
@@ -3538,7 +3432,7 @@ static bool colors_hle_lin_80365f80(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036f160(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036f160(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036F160: lwz     r8, -888(r2)
@@ -3679,7 +3573,7 @@ static bool colors_hle_lin_8036f160(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036ab30(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036ab30(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8036AB30: lwz     r8, -888(r2)
@@ -3759,7 +3653,7 @@ static bool colors_hle_lin_8036ab30(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80108944(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80108944(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -3793,7 +3687,7 @@ static bool colors_hle_lin_80108944(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80369fe0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80369fe0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 80369FE0: lis     r4, -13311
@@ -3840,7 +3734,7 @@ static bool colors_hle_lin_80369fe0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8005e41c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8005e41c(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 8005E41C: lwz     r0, 4(r3)
@@ -3870,7 +3764,7 @@ static bool colors_hle_lin_8005e41c(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80220c34(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80220c34(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 80220C34: lwz     r0, 4(r3)
@@ -3903,7 +3797,7 @@ static bool colors_hle_lin_80220c34(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036f0e0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036f0e0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -3970,7 +3864,7 @@ static bool colors_hle_lin_8036f0e0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_8036b600(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_8036b600(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -4016,7 +3910,7 @@ static bool colors_hle_lin_8036b600(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80015be0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80015be0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 80015BE0: rlwinm r0, r4, 2, 0, 29
@@ -4043,7 +3937,7 @@ static bool colors_hle_lin_80015be0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_804855d8(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_804855d8(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 804855D8: lwz     r0, 364(r3)
@@ -4062,7 +3956,7 @@ static bool colors_hle_lin_804855d8(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_803482b0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_803482b0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -4152,7 +4046,7 @@ static bool colors_hle_lin_803482b0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_805e3ac0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_805e3ac0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -4218,7 +4112,7 @@ static bool colors_hle_lin_805e3ac0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80045bfc(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80045bfc(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (g_ppc_lazy_fp_enabled && !(ctx->msr & PPC_MSR_FP))
@@ -4246,7 +4140,7 @@ static bool colors_hle_lin_80045bfc(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_lin_80365fc0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_lin_80365fc0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
     // 80365FC0: lis     r4, -13312

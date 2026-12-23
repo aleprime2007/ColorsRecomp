@@ -7,17 +7,20 @@ project(colors_module_wrapper C)
 # The vendored ModernGekko module template owns the StaticRecomp ABI, the
 # chunk tables and the GXRuntime CPU objects; duplicating that glue here would
 # let the ABI drift.  Instead this wrapper adds the template as a subproject
-# and injects two small sources: batch_dispatch.c batches several guest
-# blocks per chassis dispatch, and cpk_hle.c implements the game's CRI CPK
-# file-reading calls through the CPUState host-call hook.  The template's own
-# export is renamed so the override can provide the real
+# and injects the module-side sources: batch_dispatch.c batches several guest
+# blocks per chassis dispatch, cpk_hle.c implements the game's CRI CPK file
+# reading, audio_hle.c implements native game-audio decoding and mixing, and
+# render_hle.c implements compiled high-level scene draw rendering.
+# The template's own export is renamed so the override can provide the real
 # staticrecomp_get_module.
 #
 # The top-level build passes:
-#   COLORS_TEMPLATE_DIR   vendored module-template directory
-#   COLORS_BATCH_SOURCE   batched-dispatch override source
-#   COLORS_HLE_SOURCE     game-specific HLE source (CPK reader)
-#   COLORS_MODULE_TARGET  expected module target (g<game id>_recomp)
+#   COLORS_TEMPLATE_DIR       vendored module-template directory
+#   COLORS_BATCH_SOURCE       batched-dispatch override source
+#   COLORS_HLE_SOURCE         game-specific HLE source (CPK reader)
+#   COLORS_AUDIO_HLE_SOURCE   native game-audio HLE source
+#   COLORS_RENDER_HLE_SOURCE  high-level scene renderer HLE source
+#   COLORS_MODULE_TARGET      expected module target (g<game id>_recomp)
 # plus the template's usual GAME_ID/GENERATED_DIR/GXRUNTIME_DIR/... settings.
 # ---------------------------------------------------------------------------
 
@@ -29,6 +32,8 @@ set(COLORS_HLE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/cpk_hle.c" CACHE FILEPATH
     "Game-specific HLE source (CRI CPK file reading)")
 set(COLORS_AUDIO_HLE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/audio_hle.c" CACHE FILEPATH
     "Game-specific HLE source (native game audio decoding and mixing)")
+set(COLORS_RENDER_HLE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/render_hle.c" CACHE FILEPATH
+    "High-level scene renderer HLE source")
 set(COLORS_MODULE_TARGET "" CACHE STRING
     "Name of the module target to extend")
 
@@ -64,13 +69,22 @@ set_target_properties("${COLORS_MODULE_TARGET}" PROPERTIES
 
 # Keep the wrapper sources out of the generated-chunk unity batches so a
 # change to the HLE layer does not force unrelated chunk files to be rebuilt.
+if(NOT COLORS_RENDER_HLE_SOURCE OR NOT EXISTS "${COLORS_RENDER_HLE_SOURCE}")
+    message(FATAL_ERROR
+        "COLORS_RENDER_HLE_SOURCE must name render_hle.c "
+        "(got '${COLORS_RENDER_HLE_SOURCE}').")
+endif()
+
 set_source_files_properties("${COLORS_BATCH_SOURCE}" "${COLORS_HLE_SOURCE}"
-    "${COLORS_AUDIO_HLE_SOURCE}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+    "${COLORS_AUDIO_HLE_SOURCE}" "${COLORS_RENDER_HLE_SOURCE}"
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 target_sources("${COLORS_MODULE_TARGET}" PRIVATE
-    "${COLORS_BATCH_SOURCE}" "${COLORS_HLE_SOURCE}" "${COLORS_AUDIO_HLE_SOURCE}")
+    "${COLORS_BATCH_SOURCE}" "${COLORS_HLE_SOURCE}" "${COLORS_AUDIO_HLE_SOURCE}"
+    "${COLORS_RENDER_HLE_SOURCE}")
 if(NOT WIN32)
-    target_link_libraries("${COLORS_MODULE_TARGET}" PRIVATE ${CMAKE_DL_LIBS})
+    find_package(Threads REQUIRED)
+    target_link_libraries("${COLORS_MODULE_TARGET}" PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
 endif()
 
 # Rename the template's export across the target; batch_dispatch.c #undefs the

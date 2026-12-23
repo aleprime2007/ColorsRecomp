@@ -24,6 +24,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <pthread.h>
 #define CPK_FSEEK(f, off) fseeko((f), (off_t)(off), SEEK_SET)
 #define CPK_FSEEK_END(f) fseeko((f), 0, SEEK_END)
 #define CPK_FTELL(f) ftello(f)
@@ -1367,6 +1368,7 @@ typedef struct
   u32 reg_binder;
   char reg_path[CPK_MAX_PATH];
   u64 reg_size;
+  u32 async_job_id;
 } loader_slot_t;
 
 // A loader callback is a guest function pointer.  To invoke one without
@@ -1401,6 +1403,8 @@ static u32 g_next_binder_handle = 0x4B000001u;
 static u32 g_next_bind_id = 1;
 static u32 g_next_loader_handle = 0x4C000001u;
 static CallbackContext g_cb;
+
+static void cpk_job_cancel(loader_slot_t* l);
 
 static binder_slot_t* find_binder(u32 handle)
 {
@@ -1931,6 +1935,7 @@ static bool hle_loader_destroy(CPUState* cpu)
   loader_slot_t* l = find_loader(cpu->gpr[3]);
   if (l)
   {
+    cpk_job_cancel(l);
     memset(l, 0, sizeof(*l));
     cpu->gpr[3] = 0;
   }
@@ -1993,6 +1998,7 @@ static bool hle_loader_stop(CPUState* cpu)
   }
   if (l->status != CRI_LOADER_STATUS_COMPLETE && l->status != CRI_LOADER_STATUS_ERROR)
   {
+    cpk_job_cancel(l);
     l->cancel = true;
     l->status = CRI_LOADER_STATUS_STOP;
   }
@@ -2021,28 +2027,348 @@ static bool hle_loader_get_status(CPUState* cpu)
   return true;
 }
 
-static bool loader_execute(CPUState* cpu, loader_slot_t* l, u32 binder, const char* path,
-                           u64 offset, u64 load_size, u64 buffer_size, u32 buffer, bool query_only)
+// ---------------------------------------------------------------------------
+// Asynchronous CRI loader jobs.
+//
+// criFsLoader_Load is asynchronous in CRI FS: the guest polls GetStatus or
+// waits for the completion callback while other work continues.  Reading and
+// CRILAYLA decompression happen on a host worker thread; copying into guest
+// RAM and all CPK archive/cache mutation stay on the CPU thread.  The archive
+// is retained for the lifetime of the job so unbinding a binder cannot pull a
+// mapped archive out from under the worker.
+// ---------------------------------------------------------------------------
+
+enum
 {
-  l->cancel = false;
-  if (!l->used || !path || !*path)
+  CPK_JOB_KIND_COMPRESSED = 1,
+  CPK_JOB_KIND_RAW = 2,
+};
+
+enum
+{
+  CPK_JOB_STATE_QUEUED = 1,
+  CPK_JOB_STATE_RUNNING = 2,
+  CPK_JOB_STATE_DONE = 3,
+};
+
+#define CPK_MAX_JOBS 32
+
+typedef struct
+{
+  bool used;
+  bool cancelled;
+  u8 state;
+  u32 id;
+  u32 loader_handle;
+  int kind;
+  char host_path[CPK_MAX_HOST_PATH];
+  u64 read_offset;
+  u64 read_len;
+  u64 extract_size;
+  u64 slice_offset;
+  u64 slice_req;
+  u32 buffer;
+  u32 entry_index;
+  cpk_archive_t* archive;
+  const u8* map_ptr;
+  int result;
+  u8* data;
+  u64 data_len;
+} cpk_job_t;
+
+static void cpk_job_execute(cpk_job_t* j)
+{
+  j->result = CRI_ERR_NG;
+  j->data = NULL;
+  j->data_len = 0;
+  if (j->kind == CPK_JOB_KIND_COMPRESSED)
   {
-    l->status = CRI_LOADER_STATUS_ERROR;
+    if (!j->map_ptr && j->read_len > 0)
+    {
+      if (j->read_len > (u64)SIZE_MAX || j->read_len > CPK_MAX_RAW_ALLOC)
+        return;
+      FILE* f = fopen(j->host_path, "rb");
+      if (!f)
+        return;
+      u8* raw = NULL;
+      if (CPK_FSEEK(f, j->read_offset) == 0)
+      {
+        raw = (u8*)malloc((size_t)j->read_len);
+        if (raw && fread(raw, 1, (size_t)j->read_len, f) != (size_t)j->read_len)
+        {
+          free(raw);
+          raw = NULL;
+        }
+      }
+      fclose(f);
+      if (!raw)
+        return;
+      u64 out_len = 0;
+      u8* decoded = crilayla_decompress(raw, (size_t)j->read_len, j->extract_size, &out_len);
+      free(raw);
+      if (!decoded)
+        return;
+      j->data = decoded;
+      j->data_len = out_len;
+      j->result = CRI_OK;
+      return;
+    }
+    if (!j->map_ptr || j->read_len < 8 || j->read_len > CPK_MAX_RAW_ALLOC)
+      return;
+    u64 out_len = 0;
+    u8* decoded = crilayla_decompress(j->map_ptr, (size_t)j->read_len, j->extract_size, &out_len);
+    if (!decoded)
+      return;
+    j->data = decoded;
+    j->data_len = out_len;
+    j->result = CRI_OK;
+    return;
+  }
+
+  if (j->slice_req == 0)
+  {
+    j->result = CRI_OK;
+    return;
+  }
+  if (j->slice_req > (u64)SIZE_MAX || j->slice_req > CPK_MAX_RAW_ALLOC)
+    return;
+  const size_t req = (size_t)j->slice_req;
+  u8* buf = (u8*)malloc(req);
+  if (!buf)
+    return;
+  bool ok = false;
+  if (j->map_ptr)
+  {
+    memcpy(buf, j->map_ptr, req);
+    ok = true;
+  }
+  else
+  {
+    FILE* f = fopen(j->host_path, "rb");
+    if (f)
+    {
+      if (CPK_FSEEK(f, j->read_offset) == 0 && fread(buf, 1, req, f) == req)
+        ok = true;
+      fclose(f);
+    }
+  }
+  if (!ok)
+  {
+    free(buf);
+    return;
+  }
+  j->data = buf;
+  j->data_len = (u64)req;
+  j->result = CRI_OK;
+}
+
+static void cpk_job_release(cpk_job_t* j)
+{
+  if (!j)
+    return;
+  free(j->data);
+  j->data = NULL;
+  if (j->archive)
+  {
+    cpk_archive_free(j->archive);
+    j->archive = NULL;
+  }
+}
+
+static void cpk_job_apply_result(CPUState* cpu, loader_slot_t* l, cpk_job_t* j)
+{
+  if (j->result == CRI_OK)
+  {
+    if (j->kind == CPK_JOB_KIND_COMPRESSED)
+    {
+      if (j->slice_req && j->slice_offset < j->data_len)
+      {
+        u64 n = j->slice_req;
+        if (n > j->data_len - j->slice_offset)
+          n = j->data_len - j->slice_offset;
+        if (!j->data || !guest_write_bytes(cpu, j->buffer, j->data + j->slice_offset, (size_t)n))
+          j->result = CRI_ERR_NG;
+      }
+      if (j->result == CRI_OK && j->archive && j->entry_index != UINT32_MAX &&
+          j->data && j->data_len > 0 && j->data_len <= 0xffffffffull)
+      {
+        cpk_decode_cache_add(j->archive, j->entry_index, j->data, (u32)j->data_len);
+        j->data = NULL; // ownership transferred to the decode cache
+      }
+    }
+    else if (j->slice_req && j->buffer)
+    {
+      if (!j->data || !guest_write_bytes(cpu, j->buffer, j->data, (size_t)j->data_len))
+        j->result = CRI_ERR_NG;
+    }
+  }
+  if (l)
+  {
+    l->status = j->result == CRI_OK ? CRI_LOADER_STATUS_COMPLETE : CRI_LOADER_STATUS_ERROR;
+    if (l->cb_fn != 0)
+      l->cb_pending = true;
+  }
+  cpk_job_release(j);
+}
+
+#if !defined(_WIN32)
+static pthread_mutex_t g_cpk_job_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cpk_job_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t g_cpk_worker_thread;
+static bool g_cpk_worker_started;
+static cpk_job_t g_cpk_jobs[CPK_MAX_JOBS];
+static u32 g_next_job_id = 1;
+
+static void* cpk_worker_main(void* arg)
+{
+  (void)arg;
+  for (;;)
+  {
+    cpk_job_t* job = NULL;
+    pthread_mutex_lock(&g_cpk_job_mutex);
+    for (;;)
+    {
+      for (u32 i = 0; i < CPK_MAX_JOBS; ++i)
+      {
+        cpk_job_t* j = &g_cpk_jobs[i];
+        if (j->used && j->state == CPK_JOB_STATE_QUEUED)
+        {
+          job = j;
+          job->state = CPK_JOB_STATE_RUNNING;
+          break;
+        }
+      }
+      if (job)
+        break;
+      pthread_cond_wait(&g_cpk_job_cond, &g_cpk_job_mutex);
+    }
+    pthread_mutex_unlock(&g_cpk_job_mutex);
+    cpk_job_execute(job);
+    pthread_mutex_lock(&g_cpk_job_mutex);
+    job->state = CPK_JOB_STATE_DONE;
+    pthread_mutex_unlock(&g_cpk_job_mutex);
+  }
+  return NULL;
+}
+
+static bool cpk_async_worker_ensure(void)
+{
+  if (g_cpk_worker_started)
+    return true;
+  if (pthread_create(&g_cpk_worker_thread, NULL, cpk_worker_main, NULL) != 0)
+    return false;
+  pthread_detach(g_cpk_worker_thread);
+  g_cpk_worker_started = true;
+  return true;
+}
+
+static bool cpk_job_submit(loader_slot_t* l, cpk_job_t* src)
+{
+  if (!cpk_async_worker_ensure())
+    return false;
+  pthread_mutex_lock(&g_cpk_job_mutex);
+  cpk_job_t* slot = NULL;
+  for (u32 i = 0; i < CPK_MAX_JOBS; ++i)
+  {
+    if (!g_cpk_jobs[i].used)
+    {
+      slot = &g_cpk_jobs[i];
+      break;
+    }
+  }
+  if (!slot)
+  {
+    pthread_mutex_unlock(&g_cpk_job_mutex);
     return false;
   }
+  u32 id = g_next_job_id++;
+  if (id == 0)
+    id = g_next_job_id++;
+  *slot = *src;
+  slot->used = true;
+  slot->cancelled = false;
+  slot->state = CPK_JOB_STATE_QUEUED;
+  slot->id = id;
+  slot->loader_handle = l->handle;
+  slot->result = CRI_ERR_NG;
+  slot->data = NULL;
+  slot->data_len = 0;
+  l->async_job_id = id;
+  pthread_cond_signal(&g_cpk_job_cond);
+  pthread_mutex_unlock(&g_cpk_job_mutex);
+  return true;
+}
 
-  int result = CRI_ERR_NG;
-  FileLocation loc;
-  if (locate_file(binder, path, &loc))
+static void cpk_job_cancel(loader_slot_t* l)
+{
+  if (!l || l->async_job_id == 0)
+    return;
+  pthread_mutex_lock(&g_cpk_job_mutex);
+  for (u32 i = 0; i < CPK_MAX_JOBS; ++i)
   {
-    if (query_only || (load_size == 0 && buffer == 0 && buffer_size == 0))
-      result = CRI_OK;
-    else if (loc.entry)
-      result = cpk_entry_load(loc.archive, loc.entry, offset, load_size, buffer_size, cpu, buffer);
-    else
-      result = load_loose_file(loc.host_path, offset, load_size, buffer_size, cpu, buffer);
+    if (g_cpk_jobs[i].used && g_cpk_jobs[i].id == l->async_job_id)
+    {
+      g_cpk_jobs[i].cancelled = true;
+      break;
+    }
   }
+  pthread_mutex_unlock(&g_cpk_job_mutex);
+  l->async_job_id = 0;
+}
 
+static void cpk_jobs_poll(CPUState* cpu)
+{
+  for (;;)
+  {
+    cpk_job_t job;
+    bool found = false;
+    pthread_mutex_lock(&g_cpk_job_mutex);
+    for (u32 i = 0; i < CPK_MAX_JOBS; ++i)
+    {
+      if (g_cpk_jobs[i].used && g_cpk_jobs[i].state == CPK_JOB_STATE_DONE)
+      {
+        job = g_cpk_jobs[i];
+        memset(&g_cpk_jobs[i], 0, sizeof(g_cpk_jobs[i]));
+        found = true;
+        break;
+      }
+    }
+    pthread_mutex_unlock(&g_cpk_job_mutex);
+    if (!found)
+      break;
+    loader_slot_t* l = find_loader(job.loader_handle);
+    const bool current = l && l->used && l->async_job_id == job.id && !job.cancelled;
+    if (current && cpu)
+    {
+      l->async_job_id = 0;
+      cpk_job_apply_result(cpu, l, &job);
+    }
+    else
+    {
+      cpk_job_release(&job);
+    }
+  }
+}
+#else
+static bool cpk_job_submit(loader_slot_t* l, cpk_job_t* src)
+{
+  (void)l;
+  (void)src;
+  return false;
+}
+static void cpk_job_cancel(loader_slot_t* l)
+{
+  if (l)
+    l->async_job_id = 0;
+}
+static void cpk_jobs_poll(CPUState* cpu)
+{
+  (void)cpu;
+}
+#endif
+
+static void loader_complete_sync(CPUState* cpu, loader_slot_t* l, int result)
+{
   if (result == CRI_OK)
   {
     l->status = CRI_LOADER_STATUS_COMPLETE;
@@ -2055,7 +2381,181 @@ static bool loader_execute(CPUState* cpu, loader_slot_t* l, u32 binder, const ch
   }
   if (l->cb_fn != 0)
     l->cb_pending = true;
-  return result == CRI_OK;
+}
+
+static bool loader_execute(CPUState* cpu, loader_slot_t* l, u32 binder, const char* path,
+                           u64 offset, u64 load_size, u64 buffer_size, u32 buffer, bool query_only)
+{
+  cpk_job_cancel(l);
+  l->cancel = false;
+  if (!l->used || !path || !*path)
+  {
+    l->status = CRI_LOADER_STATUS_ERROR;
+    return false;
+  }
+
+  FileLocation loc;
+  if (!locate_file(binder, path, &loc))
+  {
+    loader_complete_sync(cpu, l, CRI_ERR_NG);
+    return false;
+  }
+  if (query_only || (load_size == 0 && buffer == 0 && buffer_size == 0))
+  {
+    loader_complete_sync(cpu, l, CRI_OK);
+    return true;
+  }
+
+  cpk_job_t job;
+  memset(&job, 0, sizeof(job));
+  job.entry_index = UINT32_MAX;
+  job.buffer = buffer;
+  job.result = CRI_ERR_NG;
+
+  if (loc.entry && loc.archive)
+  {
+    cpk_archive_t* cpk = loc.archive;
+    cpk_entry_t* e = loc.entry;
+    if ((!cpk->fp && !cpk->map) || e->actual_offset >= cpk->host_size)
+    {
+      loader_complete_sync(cpu, l, CRI_ERR_NG);
+      return false;
+    }
+    const u64 actual = e->actual_offset;
+    u64 avail = e->extract_size > offset ? e->extract_size - offset : 0;
+    u64 req = load_size;
+    if (req == 0)
+      req = avail;
+    if (buffer_size && req > buffer_size)
+      req = buffer_size;
+    if (req > avail)
+      req = avail;
+    if (req > 0 && !buffer)
+    {
+      loader_complete_sync(cpu, l, CRI_ERR_NG);
+      return false;
+    }
+
+    const u32 idx = cpk_entry_index(cpk, e);
+    if (idx != UINT32_MAX)
+    {
+      u32 cached_len = 0;
+      if (cpk_decode_cache_find(cpk, idx, &cached_len))
+      {
+        int result = cpk_entry_load(cpk, e, offset, load_size, buffer_size, cpu, buffer);
+        loader_complete_sync(cpu, l, result);
+        return result == CRI_OK;
+      }
+    }
+
+    if (e->file_size < 8)
+    {
+      loader_complete_sync(cpu, l, CRI_ERR_NG);
+      return false;
+    }
+    u8 magic[8];
+    const u8* magic_ptr = cpk_archive_ptr(cpk, actual, 8u);
+    if (magic_ptr)
+      memcpy(magic, magic_ptr, 8);
+    else if (!cpk_archive_read_at(cpk, actual, magic, 8))
+    {
+      loader_complete_sync(cpu, l, CRI_ERR_NG);
+      return false;
+    }
+
+    if (memcmp(magic, "CRILAYLA", 8) == 0)
+    {
+      if (e->file_size > CPK_MAX_RAW_ALLOC)
+      {
+        loader_complete_sync(cpu, l, CRI_ERR_NG);
+        return false;
+      }
+      job.kind = CPK_JOB_KIND_COMPRESSED;
+      snprintf(job.host_path, sizeof(job.host_path), "%s", cpk->host_path);
+      job.read_offset = actual;
+      job.read_len = e->file_size;
+      job.extract_size = e->extract_size;
+      job.slice_offset = offset;
+      job.slice_req = req;
+      job.entry_index = idx;
+      job.archive = cpk;
+      ++cpk->refs;
+      job.map_ptr = cpk_archive_ptr(cpk, actual, (size_t)e->file_size);
+    }
+    else
+    {
+      u64 raw_avail = e->file_size > offset ? e->file_size - offset : 0;
+      u64 raw_req = req;
+      if (raw_req > raw_avail)
+        raw_req = raw_avail;
+      if (raw_req == 0)
+      {
+        loader_complete_sync(cpu, l, CRI_OK);
+        return true;
+      }
+      if (raw_req > CPK_MAX_RAW_ALLOC)
+      {
+        int result = cpk_entry_load(cpk, e, offset, load_size, buffer_size, cpu, buffer);
+        loader_complete_sync(cpu, l, result);
+        return result == CRI_OK;
+      }
+      job.kind = CPK_JOB_KIND_RAW;
+      snprintf(job.host_path, sizeof(job.host_path), "%s", cpk->host_path);
+      job.read_offset = actual + offset;
+      job.slice_req = raw_req;
+      job.map_ptr = cpk_archive_ptr(cpk, actual + offset, (size_t)raw_req);
+      if (job.map_ptr)
+      {
+        job.archive = cpk;
+        ++cpk->refs;
+      }
+    }
+  }
+  else
+  {
+    const u64 file_size = loc.size;
+    u64 avail = file_size > offset ? file_size - offset : 0;
+    u64 req = load_size;
+    if (req == 0)
+      req = avail;
+    if (buffer_size && req > buffer_size)
+      req = buffer_size;
+    if (req > avail)
+      req = avail;
+    if (req > 0 && !buffer)
+    {
+      loader_complete_sync(cpu, l, CRI_ERR_NG);
+      return false;
+    }
+    if (req == 0)
+    {
+      loader_complete_sync(cpu, l, CRI_OK);
+      return true;
+    }
+    if (req > CPK_MAX_RAW_ALLOC)
+    {
+      int result = load_loose_file(loc.host_path, offset, load_size, buffer_size, cpu, buffer);
+      loader_complete_sync(cpu, l, result);
+      return result == CRI_OK;
+    }
+    job.kind = CPK_JOB_KIND_RAW;
+    snprintf(job.host_path, sizeof(job.host_path), "%s", loc.host_path);
+    job.read_offset = offset;
+    job.slice_req = req;
+  }
+
+  if (cpk_job_submit(l, &job))
+  {
+    l->status = CRI_LOADER_STATUS_LOADING;
+    cpu->gpr[3] = 0;
+    return true;
+  }
+
+  // No worker thread (or no free job slot): complete synchronously.
+  cpk_job_execute(&job);
+  cpk_job_apply_result(cpu, l, &job);
+  cpu->gpr[3] = job.result == CRI_OK ? 0u : (u32)(s32)CRI_ERR_NG;
+  return job.result == CRI_OK;
 }
 
 static bool hle_loader_load(CPUState* cpu)
@@ -2486,6 +2986,10 @@ bool colors_cpk_hle_handle(CPUState* cpu, u32 address)
 {
   if (!cpu)
     return false;
+
+  // Complete background loads on the CPU thread before exposing status or
+  // invoking completion callbacks.
+  cpk_jobs_poll(cpu);
 
   // Callback trampoline and CRI update rendezvous.
   if (address == CPK_CALLBACK_TRAMPOLINE && g_cb.active)

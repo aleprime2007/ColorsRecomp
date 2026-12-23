@@ -58,6 +58,7 @@
 
 #include "audio_hle.h"
 #include "cpk_hle.h"
+#include "render_hle.h"
 #include "generated.h"
 
 #include <math.h>
@@ -88,10 +89,28 @@ static bool g_batch_enabled;
 static s64 g_batch_cycles;
 static u32 g_batch_blocks;
 static u32 g_idle_pc;
-static int g_batch_slow;
+int g_batch_slow;
+unsigned dolrecomp_call_depth;
+static u64 s_batch_tb_base;
+static s64 s_batch_dc_base;
+static int s_batch_active;
+
+static inline u64 colors_batch_timebase_now(CPUState* ctx)
+{
+  if (!s_batch_active)
+    return ctx->timebase;
+  return s_batch_tb_base + (u64)(s_batch_dc_base - ctx->downcount);
+}
+
+u64 colors_batch_current_timebase(CPUState* ctx)
+{
+  return colors_batch_timebase_now(ctx);
+}
 static bool g_batch_gx;
+static CPUState* g_current_cpu;
 static bool g_hooks_installed;
 static bool g_sdk_hle = true;
+int colors_hle_direct_enabled;
 static u8* g_l1_cache;
 // Saved hook set, valid only between colors_hooks_install/restore.
 typedef struct ColorsSavedHooks
@@ -107,6 +126,11 @@ static ColorsSavedHooks g_saved_hooks;
 
 #define COLORS_L1_CACHE_BASE 0xE0000000u
 #define COLORS_L1_CACHE_SIZE 0x00040000u
+
+#define COLORS_CHUNK_BASE 0x800113C0u
+#define COLORS_CHUNK_SPAN 0x00701240u
+#define COLORS_CHUNK_SIZE 0x00004000u
+#define COLORS_CHUNK_COUNT ((COLORS_CHUNK_SPAN + COLORS_CHUNK_SIZE - 1u) / COLORS_CHUNK_SIZE)
 
 static inline bool colors_l1_offset(u32 ea, u8 size, u32* off_out)
 {
@@ -297,31 +321,36 @@ static void colors_instruction_fallback(CPUState* cpu, u32 raw, u32 cia)
 // Native replacements for hot, guest-visible library routines that are pure
 // memory/cache operations.  These run on the CPU thread inside a batch and do
 // not end it: they only touch guest RAM/registers and cannot raise exceptions.
-static inline u8* colors_guest_ptr(CPUState* cpu, u32 addr, u64 len)
+static __attribute__((noinline)) u8* colors_guest_ptr_slow(CPUState* cpu, u32 addr, u64 len)
 {
+  const u32 off = addr & 0x3FFFFFFFu;
+  if (cpu->exram && off >= 0x10000000u)
+  {
+    const u32 eoff = off - 0x10000000u;
+    if ((u64)eoff + len <= cpu->exram_size)
+      return cpu->exram + eoff;
+  }
   if (g_l1_cache && addr >= 0xE0000000u)
   {
-    const u64 off = (u64)(addr - 0xE0000000u);
-    if (off + len <= 0x00040000u)
-      return g_l1_cache + off;
-  }
-  const u32 masked = addr & ~0x40000000u;
-  if (cpu->exram && masked >= 0x90000000u)
-  {
-    const u64 off = (u64)(masked - 0x90000000u);
-    if (off + len <= cpu->exram_size)
-      return cpu->exram + off;
-  }
-  if (cpu->ram && masked >= 0x80000000u)
-  {
-    const u64 off = (u64)(masked - 0x80000000u);
-    if (off + len <= cpu->ram_size)
-      return cpu->ram + off;
+    const u64 l1 = (u64)(addr - 0xE0000000u);
+    if (l1 + len <= 0x00040000u)
+      return g_l1_cache + l1;
   }
   return NULL;
 }
 
-static inline bool colors_guest_read_u8(CPUState* cpu, u32 addr, u8* out)
+static inline __attribute__((always_inline)) u8* colors_guest_ptr(CPUState* cpu, u32 addr, u64 len)
+{
+  if (__builtin_expect((addr & 0x80000000u) != 0u, 1))
+  {
+    const u32 off = addr & 0x3FFFFFFFu;
+    if (__builtin_expect((u64)off + len <= cpu->ram_size, 1))
+      return cpu->ram + off;
+  }
+  return colors_guest_ptr_slow(cpu, addr, len);
+}
+
+static inline __attribute__((always_inline)) bool colors_guest_read_u8(CPUState* cpu, u32 addr, u8* out)
 {
   u8* p = colors_guest_ptr(cpu, addr, 1u);
   if (!p)
@@ -330,7 +359,7 @@ static inline bool colors_guest_read_u8(CPUState* cpu, u32 addr, u8* out)
   return true;
 }
 
-static inline bool colors_guest_read_u16(CPUState* cpu, u32 addr, u16* out)
+static inline __attribute__((always_inline)) bool colors_guest_read_u16(CPUState* cpu, u32 addr, u16* out)
 {
   u8* p = colors_guest_ptr(cpu, addr, 2u);
   if (!p)
@@ -339,7 +368,7 @@ static inline bool colors_guest_read_u16(CPUState* cpu, u32 addr, u16* out)
   return true;
 }
 
-static inline bool colors_guest_read_u32(CPUState* cpu, u32 addr, u32* out)
+static inline __attribute__((always_inline)) bool colors_guest_read_u32(CPUState* cpu, u32 addr, u32* out)
 {
   u8* p = colors_guest_ptr(cpu, addr, 4u);
   if (!p)
@@ -348,11 +377,13 @@ static inline bool colors_guest_read_u32(CPUState* cpu, u32 addr, u32* out)
   return true;
 }
 
-static inline bool colors_guest_write_u32(CPUState* cpu, u32 addr, u32 value)
+static inline __attribute__((always_inline)) bool colors_guest_write_u32(CPUState* cpu, u32 addr, u32 value)
 {
   u8* p = colors_guest_ptr(cpu, addr, 4u);
   if (!p)
     return false;
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_note_ptr(cpu, p, 4u);
   p[0] = (u8)(value >> 24);
   p[1] = (u8)(value >> 16);
   p[2] = (u8)(value >> 8);
@@ -360,23 +391,47 @@ static inline bool colors_guest_write_u32(CPUState* cpu, u32 addr, u32 value)
   return true;
 }
 
-static inline bool colors_guest_write_u8(CPUState* cpu, u32 addr, u8 value)
+static inline __attribute__((always_inline)) bool colors_guest_write_u8(CPUState* cpu, u32 addr, u8 value)
 {
   u8* p = colors_guest_ptr(cpu, addr, 1u);
   if (!p)
     return false;
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_note_ptr(cpu, p, 1u);
   *p = value;
   return true;
 }
 
-static inline bool colors_guest_write_u16(CPUState* cpu, u32 addr, u16 value)
+static inline __attribute__((always_inline)) bool colors_guest_write_u16(CPUState* cpu, u32 addr, u16 value)
 {
   u8* p = colors_guest_ptr(cpu, addr, 2u);
   if (!p)
     return false;
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_note_ptr(cpu, p, 2u);
   p[0] = (u8)(value >> 8);
   p[1] = (u8)value;
   return true;
+}
+
+static inline u32 colors_load_be32(const u8* p)
+{
+  return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static inline void colors_store_be32_raw(u8* p, u32 value)
+{
+  p[0] = (u8)(value >> 24);
+  p[1] = (u8)(value >> 16);
+  p[2] = (u8)(value >> 8);
+  p[3] = (u8)value;
+}
+
+static inline void colors_store_be32(u8* p, u32 value)
+{
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_note_ptr(g_current_cpu, p, 4u);
+  colors_store_be32_raw(p, value);
 }
 
 static inline bool colors_sdk_copy(CPUState* ctx, u32 dst, u32 src, u32 len, s64 charge)
@@ -385,6 +440,8 @@ static inline bool colors_sdk_copy(CPUState* ctx, u32 dst, u32 src, u32 len, s64
   u8* s = colors_guest_ptr(ctx, src, len);
   if (!d || !s)
     return false;
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_note_ptr(ctx, d, len);
   memmove(d, s, len);
   ctx->downcount -= charge;
   ctx->pc = ctx->lr & ~3u;
@@ -516,6 +573,8 @@ static inline bool colors_sdk_memmove(CPUState* ctx)
     u8* s = colors_guest_ptr(ctx, src, len);
     if (!d || !s)
       return false;
+    if (__builtin_expect(colors_render_hle_capturing, 0))
+      colors_render_hle_note_ptr(ctx, d, len);
     memmove(d, s, len);
     // Approximate the cycle cost of the emulated copy loops so emulated
     // timing stays in the same range as the recompiled function.
@@ -578,30 +637,16 @@ static inline bool colors_sdk_dcbz_zero(CPUState* ctx)
   return true;
 }
 
-static inline u32 colors_load_be32(const u8* p)
-{
-  return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
-}
-
-static inline void colors_store_be32(u8* p, u32 value)
-{
-  p[0] = (u8)(value >> 24);
-  p[1] = (u8)(value >> 16);
-  p[2] = (u8)(value >> 8);
-  p[3] = (u8)value;
-}
-
 // Matches the PSQ single-precision load/store round trip (the store side
 // flushes denormal results to signed zero).
 static inline u32 colors_psq_roundtrip_bits(u32 bits)
 {
-  const f64 value = dolrecomp_f32_from_bits(bits);
-  u64 b;
-  memcpy(&b, &value, sizeof(b));
-  const u32 exp = (u32)((b >> 52) & 0x7FFu);
-  if (exp > 896u || (b & 0x7FFFFFFFFFFFFFFFull) == 0)
-    return (u32)(((b >> 32) & 0xC0000000u) | ((b >> 29) & 0x3FFFFFFFu));
-  return (u32)((b >> 32) & 0x80000000u);
+  // Round-tripping a guest single through its exact double representation
+  // preserves every non-zero exponent pattern; subnormals flush to signed
+  // zero on the PSQ store path.
+  if (__builtin_expect((bits & 0x7F800000u) != 0u, 1))
+    return bits;
+  return bits & 0x80000000u;
 }
 
 static inline bool colors_sdk_psq_copy(CPUState* ctx, u32 dst, u32 src, u32 count, s64 charge)
@@ -634,6 +679,38 @@ static inline void colors_store_f32_guest(u8* p, f32 value)
   u32 bits;
   memcpy(&bits, &value, sizeof(bits));
   colors_store_be32(p, bits);
+}
+
+static __attribute__((noinline)) f64 colors_f32_to_f64_slow(u32 bits)
+{
+  return dolrecomp_f32_from_bits(bits);
+}
+
+static inline f64 colors_f32_to_f64_guest(u32 bits)
+{
+  const u32 exp = bits & 0x7F800000u;
+  if (__builtin_expect(exp != 0u && exp != 0x7F800000u, 1))
+  {
+    f32 value;
+    memcpy(&value, &bits, sizeof(value));
+    return (f64)value;
+  }
+  return colors_f32_to_f64_slow(bits);
+}
+
+static __attribute__((noinline)) u32 colors_f32_to_bits_slow(f64 value)
+{
+  return dolrecomp_f32_to_bits(value);
+}
+
+static inline u32 colors_f32_to_bits_guest(f64 value)
+{
+  u64 bits;
+  memcpy(&bits, &value, sizeof(bits));
+  const u32 exp = (u32)((bits >> 52) & 0x7FFu);
+  if (__builtin_expect(exp > 896u || (bits & 0x7FFFFFFFFFFFFFFFull) == 0u, 1))
+    return (u32)(((bits >> 32) & 0xC0000000u) | ((bits >> 29) & 0x3FFFFFFFu));
+  return colors_f32_to_bits_slow(value);
 }
 
 // 0x80348C70: float dot3(const float* a /*r3*/, const float* b /*r4*/) -> f1.
@@ -725,18 +802,20 @@ static inline bool colors_sdk_gpr_helpers(CPUState* ctx, u32 address)
     u8* p = colors_guest_ptr(ctx, ctx->gpr[11] - words * 4u, (u64)words * 4u);
     if (!p)
       return false;
+    if (__builtin_expect(colors_render_hle_capturing, 0))
+      colors_render_hle_note_ptr(ctx, p, words * 4u);
     if (__builtin_expect(n == 27u, 1))
     {
-      colors_store_be32(p + 0u, ctx->gpr[27]);
-      colors_store_be32(p + 4u, ctx->gpr[28]);
-      colors_store_be32(p + 8u, ctx->gpr[29]);
-      colors_store_be32(p + 12u, ctx->gpr[30]);
-      colors_store_be32(p + 16u, ctx->gpr[31]);
+      colors_store_be32_raw(p + 0u, ctx->gpr[27]);
+      colors_store_be32_raw(p + 4u, ctx->gpr[28]);
+      colors_store_be32_raw(p + 8u, ctx->gpr[29]);
+      colors_store_be32_raw(p + 12u, ctx->gpr[30]);
+      colors_store_be32_raw(p + 16u, ctx->gpr[31]);
     }
     else
     {
       for (u32 r = n; r < 32u; ++r, p += 4)
-        colors_store_be32(p, ctx->gpr[r]);
+        colors_store_be32_raw(p, ctx->gpr[r]);
     }
     ctx->downcount -= (s64)(words * 2u + 2u);
     ctx->pc = ctx->lr & ~3u;
@@ -854,7 +933,7 @@ static inline bool colors_sdk_os_restore_int(CPUState* ctx)
 
 static inline bool colors_sdk_timebase(CPUState* ctx)
 {
-  const u64 tb = ctx->timebase;
+  const u64 tb = colors_batch_timebase_now(ctx);
   ctx->gpr[3] = (u32)(tb >> 32);
   ctx->gpr[4] = (u32)tb;
   ctx->downcount -= 12;
@@ -901,7 +980,7 @@ static inline f32 colors_load_f32_bits_canon(CPUState* ctx, u32 addr, bool* ok)
     *ok = false;
     return 0.0f;
   }
-  return (f32)dolrecomp_f32_from_bits(colors_load_be32(p));
+  return colors_load_f32_guest(p);
 }
 
 static inline bool colors_sdk_vec_addsub3(CPUState* ctx, bool subtract, s64 charge)
@@ -936,9 +1015,9 @@ static inline bool colors_sdk_store3_fpr(CPUState* ctx)
   const u32 dst = ctx->gpr[3];
   if (!colors_guest_ptr(ctx, dst, 12u))
     return false;
-  colors_guest_write_u32(ctx, dst + 0u, dolrecomp_f32_to_bits(ctx->fpr[1]));
-  colors_guest_write_u32(ctx, dst + 4u, dolrecomp_f32_to_bits(ctx->fpr[2]));
-  colors_guest_write_u32(ctx, dst + 8u, dolrecomp_f32_to_bits(ctx->fpr[3]));
+  colors_guest_write_u32(ctx, dst + 0u, colors_f32_to_bits_guest(ctx->fpr[1]));
+  colors_guest_write_u32(ctx, dst + 4u, colors_f32_to_bits_guest(ctx->fpr[2]));
+  colors_guest_write_u32(ctx, dst + 8u, colors_f32_to_bits_guest(ctx->fpr[3]));
   ctx->downcount -= 12;
   ctx->pc = ctx->lr & ~3u;
   return true;
@@ -997,10 +1076,10 @@ static inline bool colors_sdk_table_ptr_getter(CPUState* ctx, u32 off)
 
 static inline bool colors_sdk_fixed_u32_getter(CPUState* ctx, u32 addr)
 {
-  u32 value = 0;
-  if (!colors_guest_read_u32(ctx, addr, &value))
+  const u8* p = colors_guest_ptr(ctx, addr, 4u);
+  if (!p)
     return false;
-  ctx->gpr[3] = value;
+  ctx->gpr[3] = colors_load_be32(p);
   ctx->downcount -= 6;
   ctx->pc = ctx->lr & ~3u;
   return true;
@@ -1073,7 +1152,7 @@ static inline bool colors_sdk_float_getter_ptr8(CPUState* ctx)
   if (!colors_guest_read_u32(ctx, ctx->gpr[3] + 8u, &p) ||
       !colors_guest_read_u32(ctx, p + 12u, &bits))
     return false;
-  const f64 value = dolrecomp_f32_from_bits(bits);
+  const f64 value = colors_f32_to_f64_guest(bits);
   ctx->fpr[1] = ctx->ps1[1] = value;
   ctx->gpr[3] = p;
   ctx->downcount -= 12;
@@ -1140,8 +1219,8 @@ static inline bool colors_sdk_copy3_f32_scatter(CPUState* ctx)
     return false;
   for (u32 i = 0; i < 3; ++i)
   {
-    const f64 v = dolrecomp_f32_from_bits(colors_load_be32(s + i * 4u));
-    colors_store_be32(d + 12u + i * 16u, dolrecomp_f32_to_bits(v));
+    const f64 v = colors_f32_to_f64_guest(colors_load_be32(s + i * 4u));
+    colors_store_be32(d + 12u + i * 16u, colors_f32_to_bits_guest(v));
   }
   ctx->downcount -= 14;
   ctx->pc = ctx->lr & ~3u;
@@ -1161,7 +1240,7 @@ static inline bool colors_sdk_gather3_f32(CPUState* ctx)
   for (u32 i = 0; i < 3; ++i)
   {
     const u32 bits = colors_load_be32(src + i * 16u);
-    colors_store_be32(dst + i * 4u, dolrecomp_f32_to_bits(dolrecomp_f32_from_bits(bits)));
+    colors_store_be32(dst + i * 4u, colors_f32_to_bits_guest(colors_f32_to_f64_guest(bits)));
   }
   ctx->downcount -= 16;
   ctx->pc = ctx->lr & ~3u;
@@ -1181,7 +1260,7 @@ static inline bool colors_sdk_scatter3_f32(CPUState* ctx)
   for (u32 i = 0; i < 3; ++i)
   {
     const u32 bits = colors_load_be32(src + i * 4u);
-    colors_store_be32(dst + i * 16u, dolrecomp_f32_to_bits(dolrecomp_f32_from_bits(bits)));
+    colors_store_be32(dst + i * 16u, colors_f32_to_bits_guest(colors_f32_to_f64_guest(bits)));
   }
   ctx->gpr[3] = base;
   ctx->downcount -= 14;
@@ -1201,11 +1280,11 @@ static inline bool colors_sdk_lerp3_f32(CPUState* ctx)
   const f32 alpha = (f32)ctx->fpr[1];
   for (u32 i = 0; i < 3; ++i)
   {
-    const f32 av = (f32)dolrecomp_f32_from_bits(colors_load_be32(a + i * 4u));
-    const f32 bv = (f32)dolrecomp_f32_from_bits(colors_load_be32(b + i * 4u));
+    const f32 av = colors_load_f32_guest(a + i * 4u);
+    const f32 bv = colors_load_f32_guest(b + i * 4u);
     const f32 diff = (f32)(bv - av);
     const f32 r = fmaf(alpha, diff, av);
-    colors_store_be32(out + i * 4u, dolrecomp_f32_to_bits((f64)r));
+    colors_store_be32(out + i * 4u, colors_f32_to_bits_guest((f64)r));
   }
   ctx->downcount -= 20;
   ctx->pc = ctx->lr & ~3u;
@@ -1223,8 +1302,8 @@ static inline bool colors_sdk_aabb_overlap(CPUState* ctx)
   f32 av[6], bv[6];
   for (u32 i = 0; i < 6; ++i)
   {
-    av[i] = (f32)dolrecomp_f32_from_bits(colors_load_be32(a + i * 4u));
-    bv[i] = (f32)dolrecomp_f32_from_bits(colors_load_be32(b + i * 4u));
+    av[i] = colors_load_f32_guest(a + i * 4u);
+    bv[i] = colors_load_f32_guest(b + i * 4u);
   }
   // Layout: [0..2] = mins, [3..5] = maxs (max at offsets 12,16,20).
   bool ok = true;
@@ -1251,8 +1330,8 @@ static inline bool colors_sdk_vec_addsub_psq(CPUState* ctx, bool subtract, s64 c
     return false;
   for (u32 i = 0; i < 3; ++i)
   {
-    const f32 av = (f32)dolrecomp_f32_from_bits(colors_load_be32(a + i * 4u));
-    const f32 bv = (f32)dolrecomp_f32_from_bits(colors_load_be32(b + i * 4u));
+    const f32 av = colors_load_f32_guest(a + i * 4u);
+    const f32 bv = colors_load_f32_guest(b + i * 4u);
     const f32 r = subtract ? (f32)(av - bv) : (f32)(av + bv);
     colors_store_f32_psq_guest(out + i * 4u, r);
   }
@@ -1272,7 +1351,7 @@ static inline bool colors_sdk_vec_scale_psq(CPUState* ctx)
   const f32 scale = (f32)ctx->fpr[1];
   for (u32 i = 0; i < 3; ++i)
   {
-    const f32 av = (f32)dolrecomp_f32_from_bits(colors_load_be32(in + i * 4u));
+    const f32 av = colors_load_f32_guest(in + i * 4u);
     colors_store_f32_psq_guest(out + i * 4u, (f32)(av * scale));
   }
   ctx->downcount -= 12;
@@ -1304,12 +1383,12 @@ static inline bool colors_sdk_vec_dist_sq3(CPUState* ctx)
   u8* b = colors_guest_ptr(ctx, ctx->gpr[4], 12u);
   if (!a || !b)
     return false;
-  const f32 ax = (f32)dolrecomp_f32_from_bits(colors_load_be32(a + 0u));
-  const f32 ay = (f32)dolrecomp_f32_from_bits(colors_load_be32(a + 4u));
-  const f32 az = (f32)dolrecomp_f32_from_bits(colors_load_be32(a + 8u));
-  const f32 bx = (f32)dolrecomp_f32_from_bits(colors_load_be32(b + 0u));
-  const f32 by = (f32)dolrecomp_f32_from_bits(colors_load_be32(b + 4u));
-  const f32 bz = (f32)dolrecomp_f32_from_bits(colors_load_be32(b + 8u));
+  const f32 ax = colors_load_f32_guest(a + 0u);
+  const f32 ay = colors_load_f32_guest(a + 4u);
+  const f32 az = colors_load_f32_guest(a + 8u);
+  const f32 bx = colors_load_f32_guest(b + 0u);
+  const f32 by = colors_load_f32_guest(b + 4u);
+  const f32 bz = colors_load_f32_guest(b + 8u);
   const f32 dx = (f32)(ax - bx);
   const f32 dy = (f32)(ay - by);
   const f32 dz = (f32)(az - bz);
@@ -1331,9 +1410,9 @@ static inline bool colors_sdk_sqrt3_approx(CPUState* ctx)
   u8* v = colors_guest_ptr(ctx, ctx->gpr[3], 12u);
   if (!v)
     return false;
-  const f32 x = (f32)dolrecomp_f32_from_bits(colors_load_be32(v + 0u));
-  const f32 y = (f32)dolrecomp_f32_from_bits(colors_load_be32(v + 4u));
-  const f32 z = (f32)dolrecomp_f32_from_bits(colors_load_be32(v + 8u));
+  const f32 x = colors_load_f32_guest(v + 0u);
+  const f32 y = colors_load_f32_guest(v + 4u);
+  const f32 z = colors_load_f32_guest(v + 8u);
   const f32 x2 = (f32)(x * x);
   const f32 y2 = (f32)(y * y);
   const f32 m = fmaf(z, z, x2);
@@ -1369,9 +1448,9 @@ static inline bool colors_sdk_normalize3(CPUState* ctx, bool return_length, s64 
   u8* out = colors_guest_ptr(ctx, ctx->gpr[3], 12u);
   if (!in || !out)
     return false;
-  const f32 x = (f32)dolrecomp_f32_from_bits(colors_load_be32(in + 0u));
-  const f32 y = (f32)dolrecomp_f32_from_bits(colors_load_be32(in + 4u));
-  const f32 z = (f32)dolrecomp_f32_from_bits(colors_load_be32(in + 8u));
+  const f32 x = colors_load_f32_guest(in + 0u);
+  const f32 y = colors_load_f32_guest(in + 4u);
+  const f32 z = colors_load_f32_guest(in + 8u);
   const f32 x2 = (f32)(x * x);
   const f32 y2 = (f32)(y * y);
   const f32 m = fmaf(z, z, x2);
@@ -1446,6 +1525,8 @@ static inline bool colors_sdk_identity_mat3x4(CPUState* ctx)
     0,0,0,0, 0x3F,0x80,0x00,0x00, 0,0,0,0, 0,0,0,0,
     0,0,0,0, 0,0,0,0, 0x3F,0x80,0x00,0x00, 0,0,0,0,
   };
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_note_ptr(ctx, dst, 48u);
   memcpy(dst, matrix, 48u);
   ctx->downcount -= 18;
   ctx->pc = ctx->lr & ~3u;
@@ -1526,8 +1607,8 @@ static inline bool colors_sdk_mtx_mul_pairwise(CPUState* ctx)
   f32 a[12], b[12];
   for (u32 i = 0; i < 12; ++i)
   {
-    a[i] = (f32)dolrecomp_f32_from_bits(colors_load_be32(a8 + i * 4u));
-    b[i] = (f32)dolrecomp_f32_from_bits(colors_load_be32(b8 + i * 4u));
+    a[i] = colors_load_f32_guest(a8 + i * 4u);
+    b[i] = colors_load_f32_guest(b8 + i * 4u);
   }
   const f32 a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4], a5 = a[5];
   const f32 a6 = a[6], a7 = a[7], a8v = a[8], a9 = a[9], a10 = a[10], a11 = a[11];
@@ -1623,7 +1704,7 @@ static inline bool colors_sdk_pat_load_f32(CPUState* ctx, u8 src_reg, u8 dst_fpr
   u32 bits = 0;
   if (!colors_guest_read_u32(ctx, ctx->gpr[src_reg] + (u32)off, &bits))
     return false;
-  const f64 value = dolrecomp_f32_from_bits(bits);
+  const f64 value = colors_f32_to_f64_guest(bits);
   ctx->fpr[dst_fpr] = value;
   ctx->ps1[dst_fpr] = value;
   ctx->downcount -= charge;
@@ -1647,6 +1728,8 @@ static inline bool colors_sdk_pat_store_u8(CPUState* ctx, u8 base_reg, u8 val_re
   u8* p = colors_guest_ptr(ctx, ctx->gpr[base_reg] + (u32)off, 1u);
   if (!p)
     return false;
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_note_ptr(ctx, p, 1u);
   *p = (u8)ctx->gpr[val_reg];
   ctx->downcount -= charge;
   ctx->pc = ctx->lr & ~3u;
@@ -1660,6 +1743,8 @@ static inline bool colors_sdk_pat_store_u16(CPUState* ctx, u8 base_reg, u8 val_r
   if (!p)
     return false;
   const u16 v = (u16)ctx->gpr[val_reg];
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_note_ptr(ctx, p, 2u);
   p[0] = (u8)(v >> 8);
   p[1] = (u8)v;
   ctx->downcount -= charge;
@@ -1672,7 +1757,7 @@ static inline bool colors_sdk_pat_store_f32(CPUState* ctx, u8 base_reg, u8 src_f
 {
   if (!(ctx->msr & PPC_MSR_FP))
     return false;
-  u32 bits = dolrecomp_f32_to_bits(ctx->fpr[src_fpr]);
+  u32 bits = colors_f32_to_bits_guest(ctx->fpr[src_fpr]);
   if (!colors_guest_write_u32(ctx, ctx->gpr[base_reg] + (u32)off, bits))
     return false;
   ctx->downcount -= charge;
@@ -1688,9 +1773,9 @@ static inline bool colors_sdk_pat_store3_f32(CPUState* ctx, u8 base_reg, s32 o0,
       !colors_guest_ptr(ctx, ctx->gpr[base_reg] + (u32)o1, 4u) ||
       !colors_guest_ptr(ctx, ctx->gpr[base_reg] + (u32)o2, 4u))
     return false;
-  colors_guest_write_u32(ctx, ctx->gpr[base_reg] + (u32)o0, dolrecomp_f32_to_bits(ctx->fpr[1]));
-  colors_guest_write_u32(ctx, ctx->gpr[base_reg] + (u32)o1, dolrecomp_f32_to_bits(ctx->fpr[2]));
-  colors_guest_write_u32(ctx, ctx->gpr[base_reg] + (u32)o2, dolrecomp_f32_to_bits(ctx->fpr[3]));
+  colors_guest_write_u32(ctx, ctx->gpr[base_reg] + (u32)o0, colors_f32_to_bits_guest(ctx->fpr[1]));
+  colors_guest_write_u32(ctx, ctx->gpr[base_reg] + (u32)o1, colors_f32_to_bits_guest(ctx->fpr[2]));
+  colors_guest_write_u32(ctx, ctx->gpr[base_reg] + (u32)o2, colors_f32_to_bits_guest(ctx->fpr[3]));
   ctx->downcount -= 12;
   ctx->pc = ctx->lr & ~3u;
   return true;
@@ -1709,8 +1794,8 @@ static inline bool colors_sdk_pat_copy3_f32(CPUState* ctx, u8 dst_reg, u8 src_re
   {
     if (!colors_guest_read_u32(ctx, ctx->gpr[src_reg] + (u32)src_off[i], &vals[i]))
       return false;
-    const f64 v = dolrecomp_f32_from_bits(vals[i]);
-    vals[i] = dolrecomp_f32_to_bits(v);
+    const f64 v = colors_f32_to_f64_guest(vals[i]);
+    vals[i] = colors_f32_to_bits_guest(v);
   }
   for (u32 i = 0; i < 3; ++i)
     if (!colors_guest_write_u32(ctx, ctx->gpr[dst_reg] + (u32)dst_off[i], vals[i]))
@@ -1744,6 +1829,8 @@ static inline bool colors_sdk_pat_copy3_f64(CPUState* ctx, u8 dst_reg, u8 src_re
     u8* d = colors_guest_ptr(ctx, ctx->gpr[dst_reg] + (u32)dst_off[i], 8u);
     if (!d)
       return false;
+    if (__builtin_expect(colors_render_hle_capturing, 0))
+      colors_render_hle_note_ptr(ctx, d, 8u);
     for (u32 j = 0; j < 8; ++j)
       d[j] = (u8)(vals[i] >> (56u - j * 8u));
   }
@@ -1809,7 +1896,7 @@ static inline bool colors_sdk_pat_load_fixed_f32(CPUState* ctx, u8 dst_fpr, u8 a
   u32 bits = 0;
   if (!colors_guest_read_u32(ctx, addr_hi + (u32)off, &bits))
     return false;
-  const f64 value = dolrecomp_f32_from_bits(bits);
+  const f64 value = colors_f32_to_f64_guest(bits);
   ctx->fpr[dst_fpr] = value;
   ctx->ps1[dst_fpr] = value;
   if (addr_reg < 32u)
@@ -1841,7 +1928,7 @@ static inline bool colors_sdk_pat_ptr_load_f32(CPUState* ctx, u8 src_reg, s32 of
   if (!colors_guest_read_u32(ctx, ctx->gpr[src_reg] + (u32)off1, &p) ||
       !colors_guest_read_u32(ctx, p + (u32)off2, &bits))
     return false;
-  const f64 value = dolrecomp_f32_from_bits(bits);
+  const f64 value = colors_f32_to_f64_guest(bits);
   ctx->fpr[dst_fpr] = value;
   ctx->ps1[dst_fpr] = value;
   ctx->gpr[3] = p;
@@ -1850,282 +1937,282 @@ static inline bool colors_sdk_pat_ptr_load_f32(CPUState* ctx, u8 src_reg, s32 of
   return true;
 }
 
-#define COLORS_SDK_HLE_KEY_SLOTS 1024u
-static u32 s_sdk_hle_keys[COLORS_SDK_HLE_KEY_SLOTS];
 typedef bool (*ColorsSdkHleHandler)(CPUState*);
-static ColorsSdkHleHandler s_sdk_hle_fns[COLORS_SDK_HLE_KEY_SLOTS];
+static ColorsSdkHleHandler s_sdk_hle_handlers[256];
+static u8 s_sdk_hle_next_id;
+static u8 s_sdk_hle_ids[COLORS_CHUNK_COUNT][COLORS_CHUNK_SIZE / 4u];
 static bool s_sdk_hle_ready;
 
-static bool colors_hle_at_80348b90(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80348b90(CPUState* cpu)
 {
     return colors_sdk_vec_scale(cpu);
 }
 
-static bool colors_hle_at_80348c90(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80348c90(CPUState* cpu)
 {
     return colors_sdk_cross3(cpu);
 }
 
-static bool colors_hle_at_800043c4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_800043c4(CPUState* cpu)
 {
     return colors_sdk_memmove(cpu);
 }
 
-static bool colors_hle_at_8033fe10(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8033fe10(CPUState* cpu)
 {
     return colors_sdk_os_disable_int(cpu);
 }
 
-static bool colors_hle_at_8033fe30(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8033fe30(CPUState* cpu)
 {
     return colors_sdk_os_enable_int(cpu);
 }
 
-static bool colors_hle_at_8033fe50(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8033fe50(CPUState* cpu)
 {
     return colors_sdk_os_restore_int(cpu);
 }
 
-static bool colors_hle_at_803442b0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803442b0(CPUState* cpu)
 {
     return colors_sdk_timebase(cpu);
 }
 
-static bool colors_hle_at_803b21c0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803b21c0(CPUState* cpu)
 {
     return colors_sdk_fixed_flag_getter(cpu);
 }
 
-static bool colors_hle_at_80370354(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370354(CPUState* cpu)
 {
     return colors_sdk_any_nonzero3(cpu);
 }
 
-static bool colors_hle_at_80441120(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80441120(CPUState* cpu)
 {
     return colors_sdk_vec_scale_swapped(cpu);
 }
 
-static bool colors_hle_at_80441130(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80441130(CPUState* cpu)
 {
     return colors_sdk_vec_addsub3(cpu, false, 10);
 }
 
-static bool colors_hle_at_80439770(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80439770(CPUState* cpu)
 {
     return colors_sdk_vec_addsub3(cpu, true, 13);
 }
 
-static bool colors_hle_at_804209e8(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_804209e8(CPUState* cpu)
 {
     return colors_sdk_store3_fpr(cpu);
 }
 
-static bool colors_hle_at_80599070(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80599070(CPUState* cpu)
 {
     return colors_sdk_byte_getter(cpu, 0u, false, 0u);
 }
 
-static bool colors_hle_at_805990c0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805990c0(CPUState* cpu)
 {
     return colors_sdk_byte_getter(cpu, 1u, true, 0xFFFFFFFFu);
 }
 
-static bool colors_hle_at_805990e0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805990e0(CPUState* cpu)
 {
     return colors_sdk_byte_getter(cpu, 2u, true, 0xFFFFFFFFu);
 }
 
-static bool colors_hle_at_8059a3f0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8059a3f0(CPUState* cpu)
 {
     return colors_sdk_table_ptr_getter(cpu, 40u);
 }
 
-static bool colors_hle_at_8059a410(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8059a410(CPUState* cpu)
 {
     return colors_sdk_table_ptr_getter(cpu, 52u);
 }
 
-static bool colors_hle_at_8059a430(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8059a430(CPUState* cpu)
 {
     return colors_sdk_table_ptr_getter(cpu, 56u);
 }
 
-static bool colors_hle_at_805e9ce8(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805e9ce8(CPUState* cpu)
 {
     return colors_sdk_ptr32_getter(cpu);
 }
 
-static bool colors_hle_at_805e3c08(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805e3c08(CPUState* cpu)
 {
     return colors_sdk_fixed_u32_getter(cpu, 0x808512D0u);
 }
 
-static bool colors_hle_at_80342dd0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80342dd0(CPUState* cpu)
 {
     return colors_sdk_fixed_u32_getter(cpu, 0x800000E4u);
 }
 
-static bool colors_hle_at_803586e0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803586e0(CPUState* cpu)
 {
     return colors_sdk_indexed_table_getter(cpu, 0x807E0C60u);
 }
 
-static bool colors_hle_at_8036c460(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8036c460(CPUState* cpu)
 {
     return colors_sdk_cfg_count_getter(cpu, false);
 }
 
-static bool colors_hle_at_8036c480(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8036c480(CPUState* cpu)
 {
     return colors_sdk_cfg_count_getter(cpu, true);
 }
 
-static bool colors_hle_at_8036c4a0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8036c4a0(CPUState* cpu)
 {
     return colors_sdk_field_u32_getter(cpu, 20u);
 }
 
-static bool colors_hle_at_8036c4d0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8036c4d0(CPUState* cpu)
 {
     return colors_sdk_bit31_getter(cpu);
 }
 
-static bool colors_hle_at_803dd758(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803dd758(CPUState* cpu)
 {
     return colors_sdk_range_contains(cpu);
 }
 
-static bool colors_hle_at_80178a28(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80178a28(CPUState* cpu)
 {
     return colors_sdk_compare_scaled10(cpu);
 }
 
-static bool colors_hle_at_80163e74(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80163e74(CPUState* cpu)
 {
     return colors_sdk_copy3_f32_scatter(cpu);
 }
 
-static bool colors_hle_at_803c056c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803c056c(CPUState* cpu)
 {
     return colors_sdk_gather3_f32(cpu);
 }
 
-static bool colors_hle_at_803c05b4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803c05b4(CPUState* cpu)
 {
     return colors_sdk_scatter3_f32(cpu);
 }
 
-static bool colors_hle_at_803bf698(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803bf698(CPUState* cpu)
 {
     return colors_sdk_lerp3_f32(cpu);
 }
 
-static bool colors_hle_at_803c1140(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803c1140(CPUState* cpu)
 {
     return colors_sdk_aabb_overlap(cpu);
 }
 
-static bool colors_hle_at_8044ceb0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8044ceb0(CPUState* cpu)
 {
     return colors_sdk_vec_addsub3(cpu, false, 20);
 }
 
-static bool colors_hle_at_80030948(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80030948(CPUState* cpu)
 {
     return colors_sdk_vec_addsub_psq(cpu, false, 12);
 }
 
-static bool colors_hle_at_8002b85c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8002b85c(CPUState* cpu)
 {
     return colors_sdk_vec_addsub_psq(cpu, true, 12);
 }
 
-static bool colors_hle_at_80088bc4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80088bc4(CPUState* cpu)
 {
     return colors_sdk_vec_scale_psq(cpu);
 }
 
-static bool colors_hle_at_80348db0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80348db0(CPUState* cpu)
 {
     return colors_sdk_vec_dist_sq3(cpu);
 }
 
-static bool colors_hle_at_80348c20(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80348c20(CPUState* cpu)
 {
     return colors_sdk_sqrt3_approx(cpu);
 }
 
-static bool colors_hle_at_8057fae0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8057fae0(CPUState* cpu)
 {
     return colors_sdk_normalize3(cpu, false, 28);
 }
 
-static bool colors_hle_at_803c0508(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803c0508(CPUState* cpu)
 {
     return colors_sdk_normalize3(cpu, true, 40);
 }
 
-static bool colors_hle_at_805c0020(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805c0020(CPUState* cpu)
 {
     return colors_sdk_rsqrt_refine(cpu);
 }
 
-static bool colors_hle_at_80347b60(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80347b60(CPUState* cpu)
 {
     return colors_sdk_identity_mat3x4(cpu);
 }
 
-static bool colors_hle_at_805c01e0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805c01e0(CPUState* cpu)
 {
     return colors_sdk_psq_pack_copy(cpu);
 }
 
-static bool colors_hle_at_805c0590(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805c0590(CPUState* cpu)
 {
     return colors_sdk_psq_copy64(cpu);
 }
 
-static bool colors_hle_at_80454274(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80454274(CPUState* cpu)
 {
     return colors_sdk_index3_ptrs(cpu);
 }
 
-static bool colors_hle_at_800819c4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_800819c4(CPUState* cpu)
 {
     return colors_sdk_zero_two_words(cpu);
 }
 
-static bool colors_hle_at_805b1910(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805b1910(CPUState* cpu)
 {
     return colors_sdk_store_word_arg(cpu);
 }
 
-static bool colors_hle_at_8008998c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8008998c(CPUState* cpu)
 {
     return colors_sdk_float_getter_ptr8(cpu);
 }
 
-static bool colors_hle_at_80347bd0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80347bd0(CPUState* cpu)
 {
     return colors_sdk_mtx_mul_pairwise(cpu);
 }
 
-static bool colors_hle_at_80017118(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80017118(CPUState* cpu)
 {
     if (!(cpu->hid2 & PPC_HID2_LSQE) || !(cpu->msr & PPC_MSR_FP))
       return false;
     return colors_sdk_psq_copy(cpu, cpu->gpr[3], cpu->gpr[4], 3u, 8);
 }
 
-static bool colors_hle_at_800165bc(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_800165bc(CPUState* cpu)
 {
     if (!(cpu->hid2 & PPC_HID2_LSQE) || !(cpu->msr & PPC_MSR_FP))
       return false;
     return colors_sdk_psq_copy(cpu, cpu->gpr[3], cpu->gpr[4], 3u, 8);
 }
 
-static bool colors_hle_at_800165b4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_800165b4(CPUState* cpu)
 {
   {
     if (!(cpu->hid2 & PPC_HID2_LSQE) || !(cpu->msr & PPC_MSR_FP))
@@ -2138,7 +2225,7 @@ static bool colors_hle_at_800165b4(CPUState* cpu)
   }
 }
 
-static bool colors_hle_at_8041391c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8041391c(CPUState* cpu)
 {
   {
     if (!(cpu->hid2 & PPC_HID2_LSQE) || !(cpu->msr & PPC_MSR_FP))
@@ -2149,12 +2236,12 @@ static bool colors_hle_at_8041391c(CPUState* cpu)
       return false;
     // Copy through the same float bit roundtrip as lfs/stfs so denormal/NaN
     // handling stays consistent with the recompiled code.
-    const f64 f2 = dolrecomp_f32_from_bits(colors_load_be32(s + 0));
-    const f64 f1 = dolrecomp_f32_from_bits(colors_load_be32(s + 4));
-    const f64 f0 = dolrecomp_f32_from_bits(colors_load_be32(s + 8));
-    colors_store_be32(d + 0, dolrecomp_f32_to_bits(f2));
-    colors_store_be32(d + 4, dolrecomp_f32_to_bits(f1));
-    colors_store_be32(d + 8, dolrecomp_f32_to_bits(f0));
+    const f64 f2 = colors_f32_to_f64_guest(colors_load_be32(s + 0));
+    const f64 f1 = colors_f32_to_f64_guest(colors_load_be32(s + 4));
+    const f64 f0 = colors_f32_to_f64_guest(colors_load_be32(s + 8));
+    colors_store_be32(d + 0, colors_f32_to_bits_guest(f2));
+    colors_store_be32(d + 4, colors_f32_to_bits_guest(f1));
+    colors_store_be32(d + 8, colors_f32_to_bits_guest(f0));
     cpu->fpr[2] = cpu->ps1[2] = f2;
     cpu->fpr[1] = cpu->ps1[1] = f1;
     cpu->fpr[0] = cpu->ps1[0] = f0;
@@ -2164,7 +2251,7 @@ static bool colors_hle_at_8041391c(CPUState* cpu)
   }
 }
 
-static bool colors_hle_at_80347b90(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80347b90(CPUState* cpu)
 {
   {
     if (!(cpu->hid2 & PPC_HID2_LSQE) || !(cpu->msr & PPC_MSR_FP))
@@ -2173,7 +2260,7 @@ static bool colors_hle_at_80347b90(CPUState* cpu)
   }
 }
 
-static bool colors_hle_at_80025e5c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80025e5c(CPUState* cpu)
 {
   {
     if (!(cpu->msr & PPC_MSR_FP))
@@ -2181,81 +2268,81 @@ static bool colors_hle_at_80025e5c(CPUState* cpu)
     const u32 dst = cpu->gpr[3];
     if (!colors_guest_ptr(cpu, dst, 12u))
       return false;
-    colors_guest_write_u32(cpu, dst + 0u, dolrecomp_f32_to_bits(cpu->fpr[1]));
-    colors_guest_write_u32(cpu, dst + 4u, dolrecomp_f32_to_bits(cpu->fpr[2]));
-    colors_guest_write_u32(cpu, dst + 8u, dolrecomp_f32_to_bits(cpu->fpr[3]));
+    colors_guest_write_u32(cpu, dst + 0u, colors_f32_to_bits_guest(cpu->fpr[1]));
+    colors_guest_write_u32(cpu, dst + 4u, colors_f32_to_bits_guest(cpu->fpr[2]));
+    colors_guest_write_u32(cpu, dst + 8u, colors_f32_to_bits_guest(cpu->fpr[3]));
     cpu->downcount -= 12;
     cpu->pc = cpu->lr & ~3u;
     return true;
   }
 }
 
-static bool colors_hle_at_80598c70(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80598c70(CPUState* cpu)
 {
     return colors_sdk_bit_test(cpu);
 }
 
-static bool colors_hle_at_80598da0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80598da0(CPUState* cpu)
 {
     return colors_sdk_elem_ptr(cpu, 12u);
 }
 
-static bool colors_hle_at_80598c10(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80598c10(CPUState* cpu)
 {
     return colors_sdk_elem_ptr(cpu, 32u);
 }
 
-static bool colors_hle_at_80596b90(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80596b90(CPUState* cpu)
 {
     return colors_sdk_table_lookup(cpu, 20u);
 }
 
-static bool colors_hle_at_80597190(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80597190(CPUState* cpu)
 {
     return colors_sdk_table_lookup(cpu, 48u);
 }
 
-static bool colors_hle_at_80597290(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80597290(CPUState* cpu)
 {
     return colors_sdk_table_lookup(cpu, 56u);
 }
 
-static bool colors_hle_at_805c1540(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805c1540(CPUState* cpu)
 {
     return colors_sdk_getter(cpu);
 }
 
-static bool colors_hle_at_80599100(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80599100(CPUState* cpu)
 {
     return colors_sdk_slot_getter(cpu);
 }
 
-static bool colors_hle_at_8033b0a0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8033b0a0(CPUState* cpu)
 {
     return colors_sdk_cache_range(cpu);
 }
 
-static bool colors_hle_at_8033b190(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8033b190(CPUState* cpu)
 {
     return colors_sdk_dcbz_zero(cpu);
 }
 
-static bool colors_hle_at_80348840(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80348840(CPUState* cpu)
 {
     return colors_sdk_mtx_mul_point(cpu);
 }
 
-static bool colors_hle_at_80348c00(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80348c00(CPUState* cpu)
 {
     return colors_sdk_length_sq3(cpu);
 }
 
-static bool colors_hle_at_80348c70(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80348c70(CPUState* cpu)
 {
     return colors_sdk_dot3(cpu);
 }
 
-static bool colors_hle_at_80387488(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80387488(CPUState* cpu)
 {
     cpu->fpr[1] = acos(cpu->fpr[1]);
     cpu->downcount -= 128;
@@ -2263,7 +2350,7 @@ static bool colors_hle_at_80387488(CPUState* cpu)
     return true;
 }
 
-static bool colors_hle_at_8038748c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8038748c(CPUState* cpu)
 {
     cpu->fpr[1] = asin(cpu->fpr[1]);
     cpu->downcount -= 128;
@@ -2271,7 +2358,7 @@ static bool colors_hle_at_8038748c(CPUState* cpu)
     return true;
 }
 
-static bool colors_hle_at_80387490(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80387490(CPUState* cpu)
 {
     cpu->fpr[1] = atan2(cpu->fpr[1], cpu->fpr[2]);
     cpu->downcount -= 128;
@@ -2279,7 +2366,7 @@ static bool colors_hle_at_80387490(CPUState* cpu)
     return true;
 }
 
-static bool colors_hle_at_80387494(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80387494(CPUState* cpu)
 {
     cpu->fpr[1] = exp(cpu->fpr[1]);
     cpu->downcount -= 128;
@@ -2287,7 +2374,7 @@ static bool colors_hle_at_80387494(CPUState* cpu)
     return true;
 }
 
-static bool colors_hle_at_80387498(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80387498(CPUState* cpu)
 {
     cpu->fpr[1] = fmod(cpu->fpr[1], cpu->fpr[2]);
     cpu->downcount -= 128;
@@ -2295,7 +2382,7 @@ static bool colors_hle_at_80387498(CPUState* cpu)
     return true;
 }
 
-static bool colors_hle_at_803874a0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803874a0(CPUState* cpu)
 {
     cpu->fpr[1] = log(cpu->fpr[1]);
     cpu->downcount -= 128;
@@ -2303,7 +2390,7 @@ static bool colors_hle_at_803874a0(CPUState* cpu)
     return true;
 }
 
-static bool colors_hle_at_803874a4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803874a4(CPUState* cpu)
 {
     cpu->fpr[1] = log10(cpu->fpr[1]);
     cpu->downcount -= 128;
@@ -2311,7 +2398,7 @@ static bool colors_hle_at_803874a4(CPUState* cpu)
     return true;
 }
 
-static bool colors_hle_at_803874a8(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803874a8(CPUState* cpu)
 {
     cpu->fpr[1] = pow(cpu->fpr[1], cpu->fpr[2]);
     cpu->downcount -= 128;
@@ -2319,7 +2406,7 @@ static bool colors_hle_at_803874a8(CPUState* cpu)
     return true;
 }
 
-static bool colors_hle_at_803874ac(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803874ac(CPUState* cpu)
 {
     cpu->fpr[1] = sqrt(cpu->fpr[1]);
     cpu->downcount -= 128;
@@ -2327,347 +2414,347 @@ static bool colors_hle_at_803874ac(CPUState* cpu)
     return true;
 }
 
-static bool colors_hle_at_80370528(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370528(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370528u);
 }
 
-static bool colors_hle_at_8037052c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8037052c(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x8037052cu);
 }
 
-static bool colors_hle_at_80370530(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370530(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370530u);
 }
 
-static bool colors_hle_at_80370534(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370534(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370534u);
 }
 
-static bool colors_hle_at_80370538(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370538(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370538u);
 }
 
-static bool colors_hle_at_8037053c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8037053c(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x8037053cu);
 }
 
-static bool colors_hle_at_80370540(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370540(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370540u);
 }
 
-static bool colors_hle_at_80370544(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370544(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370544u);
 }
 
-static bool colors_hle_at_80370548(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370548(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370548u);
 }
 
-static bool colors_hle_at_8037054c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8037054c(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x8037054cu);
 }
 
-static bool colors_hle_at_80370550(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370550(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370550u);
 }
 
-static bool colors_hle_at_80370554(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370554(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370554u);
 }
 
-static bool colors_hle_at_80370558(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370558(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370558u);
 }
 
-static bool colors_hle_at_8037055c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8037055c(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x8037055cu);
 }
 
-static bool colors_hle_at_80370560(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370560(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370560u);
 }
 
-static bool colors_hle_at_80370564(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370564(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370564u);
 }
 
-static bool colors_hle_at_80370568(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370568(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370568u);
 }
 
-static bool colors_hle_at_8037056c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8037056c(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x8037056cu);
 }
 
-static bool colors_hle_at_80370570(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370570(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370570u);
 }
 
-static bool colors_hle_at_80370574(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370574(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370574u);
 }
 
-static bool colors_hle_at_80370578(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370578(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370578u);
 }
 
-static bool colors_hle_at_8037057c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8037057c(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x8037057cu);
 }
 
-static bool colors_hle_at_80370580(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370580(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370580u);
 }
 
-static bool colors_hle_at_80370584(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370584(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370584u);
 }
 
-static bool colors_hle_at_80370588(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370588(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370588u);
 }
 
-static bool colors_hle_at_8037058c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8037058c(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x8037058cu);
 }
 
-static bool colors_hle_at_80370590(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370590(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370590u);
 }
 
-static bool colors_hle_at_80370594(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370594(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370594u);
 }
 
-static bool colors_hle_at_80370598(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80370598(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x80370598u);
 }
 
-static bool colors_hle_at_8037059c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8037059c(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x8037059cu);
 }
 
-static bool colors_hle_at_803705a0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803705a0(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x803705a0u);
 }
 
-static bool colors_hle_at_803705a4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803705a4(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x803705a4u);
 }
 
-static bool colors_hle_at_803705a8(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803705a8(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x803705a8u);
 }
 
-static bool colors_hle_at_803705ac(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803705ac(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x803705acu);
 }
 
-static bool colors_hle_at_803705b0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803705b0(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x803705b0u);
 }
 
-static bool colors_hle_at_803705b4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803705b4(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x803705b4u);
 }
 
-static bool colors_hle_at_803705b8(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803705b8(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x803705b8u);
 }
 
-static bool colors_hle_at_803705bc(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803705bc(CPUState* cpu)
 {
   return colors_sdk_gpr_helpers(cpu, 0x803705bcu);
 }
 
-static bool colors_hle_at_80063f58(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80063f58(CPUState* cpu)
 {
   return colors_sdk_pat_copy3_f64(cpu, 3u, 4u, 0, 8, 16, 0, 8, 16);
 }
 
-static bool colors_hle_at_80570370(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80570370(CPUState* cpu)
 {
   return colors_sdk_pat_set_u32(cpu, 3u, 0x8082736Cu, 6);
 }
 
-static bool colors_hle_at_8033b9b0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8033b9b0(CPUState* cpu)
 {
   return colors_sdk_pat_load_fixed_u32(cpu, 3u, 0x800000D4u, 8);
 }
 
-static bool colors_hle_at_80027d50(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80027d50(CPUState* cpu)
 {
   return colors_sdk_vec_scale_psq(cpu);
 }
 
-static bool colors_hle_at_8036b8f0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8036b8f0(CPUState* cpu)
 {
   return colors_sdk_pat_store3_f32(cpu, 3u, 40, 44, 48);
 }
 
-static bool colors_hle_at_8043bc30(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8043bc30(CPUState* cpu)
 {
   return colors_sdk_pat_copy3_f32(cpu, 3u, 4u, 0, 4, 8, 0, 4, 8);
 }
 
-static bool colors_hle_at_806e5530(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_806e5530(CPUState* cpu)
 {
   return colors_sdk_pat_set_u32(cpu, 3u, 0x00000002u, 4);
 }
 
-static bool colors_hle_at_805e3b70(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805e3b70(CPUState* cpu)
 {
   return colors_sdk_pat_load_fixed_f32(cpu, 1u, 3u, 0x807B0000u, -18144, 8);
 }
 
-static bool colors_hle_at_805e3b7c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805e3b7c(CPUState* cpu)
 {
   return colors_sdk_pat_load_fixed_f32(cpu, 1u, 3u, 0x807B0000u, -18140, 8);
 }
 
-static bool colors_hle_at_805e3788(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805e3788(CPUState* cpu)
 {
   return colors_sdk_pat_load_extract(cpu, 3u, 3u, 56, 24u, 30u, 31u, 6);
 }
 
-static bool colors_hle_at_805e3794(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805e3794(CPUState* cpu)
 {
   return colors_sdk_pat_load_extract(cpu, 3u, 3u, 56, 20u, 30u, 31u, 6);
 }
 
-static bool colors_hle_at_805e37b8(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805e37b8(CPUState* cpu)
 {
   return colors_sdk_pat_load_extract(cpu, 3u, 3u, 56, 16u, 30u, 31u, 6);
 }
 
-static bool colors_hle_at_800216b8(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_800216b8(CPUState* cpu)
 {
   return colors_sdk_pat_store3_f32(cpu, 3u, 0, 4, 8);
 }
 
-static bool colors_hle_at_805e37c4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805e37c4(CPUState* cpu)
 {
   return colors_sdk_pat_load_extract(cpu, 3u, 3u, 56, 14u, 30u, 31u, 6);
 }
 
-static bool colors_hle_at_805e377c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805e377c(CPUState* cpu)
 {
   return colors_sdk_pat_load_extract(cpu, 3u, 3u, 56, 0u, 24u, 31u, 6);
 }
 
-static bool colors_hle_at_8008da8c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8008da8c(CPUState* cpu)
 {
   return colors_sdk_pat_load_extract(cpu, 3u, 3u, 16, 0u, 16u, 31u, 6);
 }
 
-static bool colors_hle_at_80108910(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80108910(CPUState* cpu)
 {
   return colors_sdk_pat_copy3_f32(cpu, 3u, 4u, 0, 4, 8, 0, 4, 8);
 }
 
-static bool colors_hle_at_8057e4c0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8057e4c0(CPUState* cpu)
 {
   return colors_sdk_pat_set_u32(cpu, 3u, 0x80833408u, 6);
 }
 
-static bool colors_hle_at_80033a44(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80033a44(CPUState* cpu)
 {
   return colors_sdk_pat_chain_u32(cpu, 3u, 3u, 40, 140, 10);
 }
 
-static bool colors_hle_at_8008d914(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8008d914(CPUState* cpu)
 {
   return colors_sdk_pat_load_u32(cpu, 3u, 3u, 28, 6);
 }
 
-static bool colors_hle_at_803f2418(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_803f2418(CPUState* cpu)
 {
   return colors_sdk_pat_copy3_f32(cpu, 3u, 4u, 0, 4, 8, 0, 4, 8);
 }
 
-static bool colors_hle_at_8036c450(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8036c450(CPUState* cpu)
 {
   return colors_sdk_pat_load_extract(cpu, 3u, 3u, 12, 5u, 3u, 26u, 6);
 }
 
-static bool colors_hle_at_80344170(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80344170(CPUState* cpu)
 {
   return colors_sdk_pat_load_u32(cpu, 3u, 3u, 724, 6);
 }
 
-static bool colors_hle_at_801f4c78(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_801f4c78(CPUState* cpu)
 {
   return colors_sdk_pat_load_f32(cpu, 3u, 1u, 0, 6);
 }
 
-static bool colors_hle_at_800216c8(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_800216c8(CPUState* cpu)
 {
   return colors_sdk_pat_copy3_f32(cpu, 3u, 4u, 0, 4, 8, 0, 4, 8);
 }
 
-static bool colors_hle_at_8033a6d0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8033a6d0(CPUState* cpu)
 {
   return colors_sdk_pat_load_u32(cpu, 3u, 3u, 40, 6);
 }
 
-static bool colors_hle_at_80188fec(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80188fec(CPUState* cpu)
 {
   return colors_sdk_pat_set_u32(cpu, 3u, 0x00000000u, 4);
 }
 
-static bool colors_hle_at_8002148c(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8002148c(CPUState* cpu)
 {
   return colors_sdk_pat_copy3_f32(cpu, 3u, 4u, 0, 4, 8, 0, 4, 8);
 }
 
-static bool colors_hle_at_80060180(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_80060180(CPUState* cpu)
 {
   return colors_sdk_pat_set_u32(cpu, 3u, 0x807D5978u, 6);
 }
 
-static bool colors_hle_at_8002e2e4(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_8002e2e4(CPUState* cpu)
 {
   return colors_sdk_pat_copy3_f32(cpu, 3u, 4u, 0, 4, 8, 0, 4, 8);
 }
 
-static bool colors_hle_at_805d45b8(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_at_805d45b8(CPUState* cpu)
 {
   return colors_sdk_pat_copy3_f64(cpu, 3u, 4u, 0, 8, 16, 0, 8, 16);
 }
@@ -2675,7 +2762,7 @@ static bool colors_hle_at_805d45b8(CPUState* cpu)
 extern void colors_runtime_gx_write_bytes(CPUState* cpu, const unsigned char* data,
                                          unsigned int len) __attribute__((weak));
 
-static u8 s_gx_stage[4096];
+static u8 s_gx_stage[8192];
 static u32 s_gx_stage_len;
 
 static __attribute__((noinline)) void colors_hle_gx_flush_slow(CPUState* cpu)
@@ -2717,10 +2804,11 @@ static __attribute__((noinline)) void colors_hle_gx_stage_slow(CPUState* cpu, co
 static inline __attribute__((always_inline)) void colors_hle_gx_stage_bytes(
     CPUState* cpu, const u8* data, u32 len)
 {
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_gx_capture_bytes(data, len);
   if (__builtin_expect(s_gx_stage_len + len <= sizeof(s_gx_stage), 1))
   {
-    for (u32 i = 0; i < len; ++i)
-      s_gx_stage[s_gx_stage_len + i] = data[i];
+    memcpy(s_gx_stage + s_gx_stage_len, data, len);
     s_gx_stage_len += len;
     return;
   }
@@ -2729,6 +2817,8 @@ static inline __attribute__((always_inline)) void colors_hle_gx_stage_bytes(
 
 static inline __attribute__((always_inline)) void colors_hle_gx_stage8(CPUState* cpu, u8 value)
 {
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_gx_capture_value((u32)value, 1u);
   if (__builtin_expect(s_gx_stage_len >= sizeof(s_gx_stage), 0))
     colors_hle_gx_flush_slow(cpu);
   s_gx_stage[s_gx_stage_len++] = value;
@@ -2736,6 +2826,8 @@ static inline __attribute__((always_inline)) void colors_hle_gx_stage8(CPUState*
 
 static inline __attribute__((always_inline)) void colors_hle_gx_stage16(CPUState* cpu, u16 value)
 {
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_gx_capture_value((u32)value, 2u);
   if (__builtin_expect(s_gx_stage_len + 2u > sizeof(s_gx_stage), 0))
   {
     u8 b[2] = {(u8)(value >> 8), (u8)value};
@@ -2743,13 +2835,14 @@ static inline __attribute__((always_inline)) void colors_hle_gx_stage16(CPUState
     return;
   }
   const u32 n = s_gx_stage_len;
-  s_gx_stage[n] = (u8)(value >> 8);
-  s_gx_stage[n + 1u] = (u8)value;
+  write_be16(s_gx_stage + n, value);
   s_gx_stage_len = n + 2u;
 }
 
 static inline __attribute__((always_inline)) void colors_hle_gx_stage32(CPUState* cpu, u32 value)
 {
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_gx_capture_value(value, 4u);
   if (__builtin_expect(s_gx_stage_len + 4u > sizeof(s_gx_stage), 0))
   {
     u8 b[4] = {(u8)(value >> 24), (u8)(value >> 16), (u8)(value >> 8), (u8)value};
@@ -2757,11 +2850,13 @@ static inline __attribute__((always_inline)) void colors_hle_gx_stage32(CPUState
     return;
   }
   const u32 n = s_gx_stage_len;
-  s_gx_stage[n] = (u8)(value >> 24);
-  s_gx_stage[n + 1u] = (u8)(value >> 16);
-  s_gx_stage[n + 2u] = (u8)(value >> 8);
-  s_gx_stage[n + 3u] = (u8)value;
+  write_be32(s_gx_stage + n, value);
   s_gx_stage_len = n + 4u;
+}
+
+void colors_render_hle_emit_gx(CPUState* cpu, const u8* data, u32 len)
+{
+  colors_hle_gx_stage_bytes(cpu, data, len);
 }
 
 static inline void colors_hle_lin_write8(CPUState* ctx, u32 ea, u8 value)
@@ -2805,7 +2900,7 @@ static inline void colors_hle_lin_write64(CPUState* ctx, u32 ea, u64 value)
   mem_write64(ctx, ea, value);
 }
 
-static bool colors_hle_manual_mtx_vec2(CPUState* csvr)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_mtx_vec2(CPUState* csvr)
 {
   CPUState* ctx = csvr;
   if (!(ctx->hid2 & PPC_HID2_LSQE) || !(ctx->msr & PPC_MSR_FP))
@@ -2815,15 +2910,15 @@ static bool colors_hle_manual_mtx_vec2(CPUState* csvr)
   u8* o8 = colors_guest_ptr(ctx, ctx->gpr[5], 12u);
   if (!m8 || !v8 || !o8)
     return false;
-  const f32 x = (f32)dolrecomp_f32_from_bits(colors_load_be32(v8 + 0u));
-  const f32 y = (f32)dolrecomp_f32_from_bits(colors_load_be32(v8 + 4u));
-  const f32 z = (f32)dolrecomp_f32_from_bits(colors_load_be32(v8 + 8u));
+  const f32 x = colors_load_f32_guest(v8 + 0u);
+  const f32 y = colors_load_f32_guest(v8 + 4u);
+  const f32 z = colors_load_f32_guest(v8 + 8u);
   for (u32 row = 0; row < 3u; ++row)
   {
     const u8* r = m8 + row * 16u;
-    const f32 m0 = (f32)dolrecomp_f32_from_bits(colors_load_be32(r + 0u));
-    const f32 m1 = (f32)dolrecomp_f32_from_bits(colors_load_be32(r + 4u));
-    const f32 m2 = (f32)dolrecomp_f32_from_bits(colors_load_be32(r + 8u));
+    const f32 m0 = colors_load_f32_guest(r + 0u);
+    const f32 m1 = colors_load_f32_guest(r + 4u);
+    const f32 m2 = colors_load_f32_guest(r + 8u);
     const f32 p0 = (f32)(m0 * x);
     const f32 p1 = (f32)(m1 * y);
     const f32 sum = (f32)(p0 + p1);
@@ -2835,7 +2930,7 @@ static bool colors_hle_manual_mtx_vec2(CPUState* csvr)
   return true;
 }
 
-static bool colors_hle_manual_mtx_scale_cols(CPUState* csvr)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_mtx_scale_cols(CPUState* csvr)
 {
   CPUState* ctx = csvr;
   if (!(ctx->hid2 & PPC_HID2_LSQE) || !(ctx->msr & PPC_MSR_FP))
@@ -2845,17 +2940,17 @@ static bool colors_hle_manual_mtx_scale_cols(CPUState* csvr)
   u8* o8 = colors_guest_ptr(ctx, ctx->gpr[3], 48u);
   if (!m8 || !s8 || !o8)
     return false;
-  const f32 sx = (f32)dolrecomp_f32_from_bits(colors_load_be32(s8 + 0u));
-  const f32 sy = (f32)dolrecomp_f32_from_bits(colors_load_be32(s8 + 4u));
-  const f32 sz = (f32)dolrecomp_f32_from_bits(colors_load_be32(s8 + 8u));
+  const f32 sx = colors_load_f32_guest(s8 + 0u);
+  const f32 sy = colors_load_f32_guest(s8 + 4u);
+  const f32 sz = colors_load_f32_guest(s8 + 8u);
   for (u32 row = 0; row < 3u; ++row)
   {
     const u8* r = m8 + row * 16u;
     u8* d = o8 + row * 16u;
-    const f32 m0 = (f32)dolrecomp_f32_from_bits(colors_load_be32(r + 0u));
-    const f32 m1 = (f32)dolrecomp_f32_from_bits(colors_load_be32(r + 4u));
-    const f32 m2 = (f32)dolrecomp_f32_from_bits(colors_load_be32(r + 8u));
-    const f32 m3 = (f32)dolrecomp_f32_from_bits(colors_load_be32(r + 12u));
+    const f32 m0 = colors_load_f32_guest(r + 0u);
+    const f32 m1 = colors_load_f32_guest(r + 4u);
+    const f32 m2 = colors_load_f32_guest(r + 8u);
+    const f32 m3 = colors_load_f32_guest(r + 12u);
     colors_store_f32_psq_guest(d + 0u, (f32)(m0 * sx));
     colors_store_f32_psq_guest(d + 4u, (f32)(m1 * sy));
     colors_store_f32_psq_guest(d + 8u, (f32)(m2 * sz));
@@ -2866,25 +2961,28 @@ static bool colors_hle_manual_mtx_scale_cols(CPUState* csvr)
   return true;
 }
 
-static bool colors_hle_manual_lookup_marker(CPUState* ctx)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_lookup_marker(CPUState* ctx)
 {
   u16 idx = 0;
   if (!colors_guest_read_u16(ctx, ctx->gpr[3] + 66u, &idx))
     return false;
-  u32 p = 0;
-  if (!colors_guest_read_u32(ctx, ctx->gpr[4] + idx, &p))
+  u8* head = colors_guest_ptr(ctx, ctx->gpr[4] + idx, 4u);
+  if (!head)
     return false;
+  u32 p = colors_load_be32(head);
   for (u32 guard = 0; guard < 256u; ++guard)
   {
     if (p == 0)
       break;
-    u32 marker = 0;
-    if (!colors_guest_read_u32(ctx, p + 12u, &marker))
+    u8* node = colors_guest_ptr(ctx, p, (u32)idx + 16u <= 4096u ? (u32)idx + 16u : 16u);
+    if (!node)
       return false;
-    if (marker == 1u)
+    if (colors_load_be32(node + 12u) == 1u)
       break;
-    if (!colors_guest_read_u32(ctx, p + idx, &p))
+    u8* next = colors_guest_ptr(ctx, p + idx, 4u);
+    if (!next)
       return false;
+    p = colors_load_be32(next);
   }
   ctx->gpr[3] = p;
   ctx->downcount -= 16;
@@ -2896,30 +2994,42 @@ static inline bool colors_sdk_gx_fast_stream_ok(CPUState* ctx, u32* gx_out)
 {
   if (!g_batch_gx || !(ctx->msr & PPC_MSR_FP) || !(ctx->hid2 & PPC_HID2_LSQE))
     return false;
-  u32 gx = 0, dirty = 0, flag0 = 0;
-  if (!colors_guest_read_u32(ctx, ctx->gpr[2] - 888u, &gx) || gx == 0)
+  const u8* slot = colors_guest_ptr(ctx, ctx->gpr[2] - 888u, 4u);
+  if (__builtin_expect(!slot, 0))
     return false;
-  if (!colors_guest_read_u32(ctx, gx + 1532u, &dirty) ||
-      !colors_guest_read_u32(ctx, gx, &flag0))
+  const u32 gx = colors_load_be32(slot);
+  if (__builtin_expect(gx == 0u, 0))
     return false;
-  if (dirty != 0u || flag0 == 0u)
-    return false;
+  const u8* base = colors_guest_ptr(ctx, gx, 1536u);
+  if (__builtin_expect(base != NULL, 1))
+  {
+    if (colors_load_be32(base + 1532u) != 0u || colors_load_be32(base) == 0u)
+      return false;
+  }
+  else
+  {
+    u32 dirty = 0, flag0 = 0;
+    if (!colors_guest_read_u32(ctx, gx + 1532u, &dirty) ||
+        !colors_guest_read_u32(ctx, gx, &flag0) ||
+        dirty != 0u || flag0 == 0u)
+      return false;
+  }
   *gx_out = gx;
   return true;
 }
 
 static inline void colors_hle_mtx_point_local(const u8* m, const u8* v, f32 out[3])
 {
-  const f32 x = (f32)dolrecomp_f32_from_bits(colors_load_be32(v + 0u));
-  const f32 y = (f32)dolrecomp_f32_from_bits(colors_load_be32(v + 4u));
-  const f32 z = (f32)dolrecomp_f32_from_bits(colors_load_be32(v + 8u));
+  const f32 x = colors_load_f32_guest(v + 0u);
+  const f32 y = colors_load_f32_guest(v + 4u);
+  const f32 z = colors_load_f32_guest(v + 8u);
   for (u32 row = 0; row < 3u; ++row)
   {
     const u8* r = m + row * 16u;
-    const f32 m0 = (f32)dolrecomp_f32_from_bits(colors_load_be32(r + 0u));
-    const f32 m1 = (f32)dolrecomp_f32_from_bits(colors_load_be32(r + 4u));
-    const f32 m2 = (f32)dolrecomp_f32_from_bits(colors_load_be32(r + 8u));
-    const f32 m3 = (f32)dolrecomp_f32_from_bits(colors_load_be32(r + 12u));
+    const f32 m0 = colors_load_f32_guest(r + 0u);
+    const f32 m1 = colors_load_f32_guest(r + 4u);
+    const f32 m2 = colors_load_f32_guest(r + 8u);
+    const f32 m3 = colors_load_f32_guest(r + 12u);
     const f32 p0 = (f32)(m0 * x);
     const f32 p1 = (f32)(m1 * y);
     const f32 l0 = fmaf(m2, z, p0);
@@ -2928,7 +3038,7 @@ static inline void colors_hle_mtx_point_local(const u8* m, const u8* v, f32 out[
   }
 }
 
-static bool colors_hle_manual_gx_setup_stream(CPUState* csvr)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_gx_setup_stream(CPUState* csvr)
 {
   CPUState* ctx = csvr;
   u32 gx = 0;
@@ -2941,7 +3051,7 @@ static bool colors_hle_manual_gx_setup_stream(CPUState* csvr)
   return true;
 }
 
-static bool colors_hle_manual_transform4_gx(CPUState* csvr)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_transform4_gx(CPUState* csvr)
 {
   CPUState* ctx = csvr;
   u32 gx = 0;
@@ -2951,9 +3061,13 @@ static bool colors_hle_manual_transform4_gx(CPUState* csvr)
   const u8* pts = colors_guest_ptr(ctx, ctx->gpr[4], 48u);
   if (!m || !pts)
     return false;
-  // Emulate the vertex-stream setup call GX setup(r3=128,r4=0,r5=4).
-  colors_hle_gx_stage8(ctx, 0x80u);
-  colors_hle_gx_stage16(ctx, 4u);
+  // Emulate the vertex-stream setup call GX setup(r3=128,r4=0,r5=4) plus
+  // the four transformed positions in one contiguous FIFO staging copy.
+  u8 stream[55];
+  stream[0] = 0x80u;
+  stream[1] = 0u;
+  stream[2] = 4u;
+  u32 pos = 3u;
   const bool write_indices = (ctx->gpr[5] & 1u) != 0u;
   for (u32 i = 0; i < 4u; ++i)
   {
@@ -2963,12 +3077,14 @@ static bool colors_hle_manual_transform4_gx(CPUState* csvr)
     memcpy(&bx, &p[0], sizeof(bx));
     memcpy(&by, &p[1], sizeof(by));
     memcpy(&bz, &p[2], sizeof(bz));
-    colors_hle_gx_stage32(ctx, bx);
-    colors_hle_gx_stage32(ctx, by);
-    colors_hle_gx_stage32(ctx, bz);
+    colors_store_be32(stream + pos, bx);
+    colors_store_be32(stream + pos + 4u, by);
+    colors_store_be32(stream + pos + 8u, bz);
+    pos += 12u;
     if (write_indices)
-      colors_hle_gx_stage8(ctx, (u8)i);
+      stream[pos++] = (u8)i;
   }
+  colors_hle_gx_stage_bytes(ctx, stream, pos);
   ctx->downcount -= 96;
   ctx->pc = ctx->lr & ~3u;
   return true;
@@ -3059,7 +3175,7 @@ static inline ColorsPS colors_ps_merge10(ColorsPS a, ColorsPS b)
 
 // 0x80366C30: steady-state timer/hardware-counter poll helper.  The cold path
 // (r3 != 0 or uninitialised) falls back to the recompiled body.
-static bool colors_hle_manual_80366c30(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_80366c30(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (ctx->gpr[3] != 0u)
@@ -3076,7 +3192,7 @@ static bool colors_hle_manual_80366c30(CPUState* cpu)
   const u32 saved_hi = colors_load_be32(g + 12u);
   const u32 saved_lo = colors_load_be32(g + 16u);
   const u32 saved_cnt = colors_load_be32(g + 4u);
-  const u64 tb = ctx->timebase;
+  const u64 tb = colors_batch_timebase_now(ctx);
   const u32 new_hi = (u32)(tb >> 32);
   const u32 new_lo = (u32)tb;
   const u32 counter = colors_runtime_mi_timer7();
@@ -3106,7 +3222,7 @@ static bool colors_hle_manual_80366c30(CPUState* cpu)
 }
 
 // 0x8036EF50: emit a GX vertex-data attribute block and stream one vertex.
-static bool colors_hle_manual_8036ef50(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_8036ef50(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!g_batch_gx || !(ctx->hid2 & PPC_HID2_LSQE) || !(ctx->msr & PPC_MSR_FP))
@@ -3136,7 +3252,7 @@ static bool colors_hle_manual_8036ef50(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_manual_8036a380(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_8036a380(CPUState* cpu)
 {
   u32 gx = 0, dirty = 0;
   if (!colors_guest_read_u32(cpu, cpu->gpr[2] - 888u, &gx) || gx == 0u)
@@ -3190,12 +3306,12 @@ static bool colors_hle_805c1580_impl(CPUState* cpu)
   return false;
 }
 
-static bool colors_hle_manual_805c1580(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_805c1580(CPUState* cpu)
 {
   return colors_hle_805c1580_impl(cpu);
 }
 
-static bool colors_hle_manual_80572df0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_80572df0(CPUState* cpu)
 {
   cpu->gpr[3] += 192u;
   return colors_hle_805c1580_impl(cpu);
@@ -3203,7 +3319,7 @@ static bool colors_hle_manual_80572df0(CPUState* cpu)
 
 // 0x805888D0: delta-vector normalization helper using the 0x805C0020
 // reciprocal-sqrt refinement (with a small-vector fallback copy).
-static bool colors_hle_manual_805888d0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_805888d0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!(ctx->hid2 & PPC_HID2_LSQE) || !(ctx->msr & PPC_MSR_FP))
@@ -3280,7 +3396,7 @@ static inline bool colors_emit_display_list(CPUState* ctx, u32 addr, u32 size)
 }
 
 // 0x8036EC40: GX call-display-list command.
-static bool colors_hle_manual_8036ec40(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_8036ec40(CPUState* cpu)
 {
   if (!colors_emit_display_list(cpu, cpu->gpr[3], cpu->gpr[4]))
     return false;
@@ -3318,7 +3434,7 @@ static inline bool colors_subresource_list(CPUState* ctx, u32 obj, u32 field_off
   return true;
 }
 
-static bool colors_hle_manual_805984d0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_805984d0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   const bool flag5 = ctx->gpr[5] != 0u;
@@ -3332,7 +3448,7 @@ static bool colors_hle_manual_805984d0(CPUState* cpu)
   return true;
 }
 
-static bool colors_hle_manual_805985b0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_805985b0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   const bool flag4 = ctx->gpr[4] != 0u;
@@ -3348,7 +3464,7 @@ static bool colors_hle_manual_805985b0(CPUState* cpu)
 }
 
 // 0x803697F0: set XF memory? (GX FIFO command pair).
-static bool colors_hle_manual_803697f0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_803697f0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!g_batch_gx)
@@ -3370,7 +3486,7 @@ static bool colors_hle_manual_803697f0(CPUState* cpu)
 }
 
 // 0x8036F290: GX indirect texture/scale state update (index 0..4 or >=5).
-static bool colors_hle_manual_8036f290(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_8036f290(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!g_batch_gx)
@@ -3414,7 +3530,7 @@ static bool colors_hle_manual_8036f290(CPUState* cpu)
 }
 
 // 0x80368CB0: GX blend/TEV stage register state update.
-static bool colors_hle_manual_80368cb0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_80368cb0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!g_batch_gx)
@@ -3453,7 +3569,7 @@ static bool colors_hle_manual_80368cb0(CPUState* cpu)
 
 // 0x8059F240: PSMTXInvXpose-style affine inverse-transpose with a
 // near-singular copy-rotation fallback.
-static bool colors_hle_manual_8059f240(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_8059f240(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!(ctx->hid2 & PPC_HID2_LSQE) || !(ctx->msr & PPC_MSR_FP))
@@ -3542,7 +3658,7 @@ static bool colors_hle_manual_8059f240(CPUState* cpu)
 }
 
 // 0x80366B10: select a GX register shadow slot pointer.
-static bool colors_hle_manual_80366b10(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_80366b10(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   u32 p20 = 0, gx = 0;
@@ -3570,7 +3686,7 @@ static bool colors_hle_manual_80366b10(CPUState* cpu)
 }
 
 // 0x8036D850: pair of packed BP-register writes from a GX shadow table.
-static bool colors_hle_manual_8036d850(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_8036d850(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!g_batch_gx)
@@ -3604,7 +3720,7 @@ static bool colors_hle_manual_8036d850(CPUState* cpu)
 }
 
 // 0x8033B3A0: locked-cache <-> physical-memory DMA register setup and copy.
-static bool colors_hle_manual_8033b3a0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_8033b3a0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!g_l1_cache)
@@ -3637,7 +3753,11 @@ static bool colors_hle_manual_8033b3a0(CPUState* cpu)
   if (to_cache)
     memcpy(g_l1_cache + cache_off, mem, (size_t)bytes);
   else
+  {
+    if (__builtin_expect(colors_render_hle_capturing, 0))
+      colors_render_hle_note_ptr(ctx, mem, (u32)bytes);
     memcpy(mem, g_l1_cache + cache_off, (size_t)bytes);
+  }
   ctx->gpr[3] = r3 & 0x1FFFFFFFu;
   ctx->gpr[6] = dmall;
   ctx->downcount -= 40;
@@ -3648,7 +3768,7 @@ static bool colors_hle_manual_8033b3a0(CPUState* cpu)
 // 0x8057FBD0: quantized table sin/cos helper (GQR3 s16/u16 quantization with
 // linear interpolation).  Only the configured GQR3 type-5 scale-0 path is
 // handled natively; anything else falls back to the recompiled body.
-static bool colors_hle_manual_8057fbd0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_8057fbd0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!(ctx->hid2 & PPC_HID2_LSQE) || !(ctx->msr & PPC_MSR_FP))
@@ -3718,7 +3838,7 @@ static bool colors_hle_manual_8057fbd0(CPUState* cpu)
 }
 
 // 0x803C1B40: six-plane/box separation check.
-static bool colors_hle_manual_803c1b40(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_803c1b40(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!(ctx->msr & PPC_MSR_FP))
@@ -3800,7 +3920,7 @@ static bool colors_hle_manual_803c1b40(CPUState* cpu)
 // Fast early-out paths for high-frequency engine/OS wrappers.  If the
 // precondition for the fast return does not hold we fall back to the
 // recompiled body without changing any architectural state.
-static bool colors_hle_manual_803520a0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_803520a0(CPUState* cpu)
 {
   if (cpu->gpr[3] != 0u)
   {
@@ -3812,7 +3932,7 @@ static bool colors_hle_manual_803520a0(CPUState* cpu)
   return false;
 }
 
-static bool colors_hle_manual_8039dbe0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_8039dbe0(CPUState* cpu)
 {
   if (cpu->gpr[3] != 0u)
   {
@@ -3834,7 +3954,7 @@ static bool colors_hle_manual_8039dbe0(CPUState* cpu)
   return false;
 }
 
-static bool colors_hle_manual_80340910(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_80340910(CPUState* cpu)
 {
   if (cpu->gpr[3] == 0u)
   {
@@ -3846,7 +3966,7 @@ static bool colors_hle_manual_80340910(CPUState* cpu)
   return false;
 }
 
-static bool colors_hle_manual_80681844(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_80681844(CPUState* cpu)
 {
   if (cpu->gpr[3] != 0u)
   {
@@ -3859,7 +3979,7 @@ static bool colors_hle_manual_80681844(CPUState* cpu)
 }
 
 // 0x80347E80: PSMTXInverse (animated/paired-single matrix inverse).
-static bool colors_hle_manual_80347e80(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_80347e80(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!(ctx->hid2 & PPC_HID2_LSQE) || !(ctx->msr & PPC_MSR_FP))
@@ -3945,7 +4065,7 @@ static bool colors_hle_manual_80347e80(CPUState* cpu)
 }
 
 // 0x80347CA0: PSMTXConcatArray (concatenate one matrix over an array).
-static bool colors_hle_manual_80347ca0(CPUState* cpu)
+__attribute__((visibility("hidden"))) bool colors_hle_manual_80347ca0(CPUState* cpu)
 {
   CPUState* ctx = cpu;
   if (!(ctx->hid2 & PPC_HID2_LSQE) || !(ctx->msr & PPC_MSR_FP))
@@ -4193,18 +4313,17 @@ static const struct { u32 address; ColorsSdkHleHandler fn; } s_sdk_hle_registry[
   { 0x805d45b8u, colors_hle_at_805d45b8 },
 };
 
-static inline u32 colors_sdk_hle_hash(u32 address)
-{
-  return (address * 2654435761u) >> 22;
-}
-
 static void colors_sdk_hle_add(u32 address, ColorsSdkHleHandler fn)
 {
-  u32 slot = colors_sdk_hle_hash(address);
-  while (s_sdk_hle_keys[slot] != 0u && s_sdk_hle_keys[slot] != address)
-    slot = (slot + 1u) & (COLORS_SDK_HLE_KEY_SLOTS - 1u);
-  s_sdk_hle_keys[slot] = address;
-  s_sdk_hle_fns[slot] = fn;
+  const u32 local = address - COLORS_CHUNK_BASE;
+  if (local >= COLORS_CHUNK_SPAN || (local & 3u) != 0u)
+    return;
+  if (s_sdk_hle_next_id == 255u)
+    return;
+  const u8 id = ++s_sdk_hle_next_id;
+  s_sdk_hle_handlers[id] = fn;
+  const u32 index = local >> 14;
+  s_sdk_hle_ids[index][(local & (COLORS_CHUNK_SIZE - 1u)) >> 2] = id;
 }
 
 static void colors_sdk_hle_init(void)
@@ -4218,21 +4337,6 @@ static void colors_sdk_hle_init(void)
     colors_sdk_hle_add(s_sdk_hle_linear_registry[i].address, s_sdk_hle_linear_registry[i].fn);
 }
 
-static inline ColorsSdkHleHandler colors_sdk_hle_find(u32 address)
-{
-  u32 slot = colors_sdk_hle_hash(address);
-  for (u32 i = 0; i < 8u; ++i)
-  {
-    const u32 key = s_sdk_hle_keys[slot];
-    if (key == address)
-      return s_sdk_hle_fns[slot];
-    if (key == 0u)
-      return 0;
-    slot = (slot + 1u) & (COLORS_SDK_HLE_KEY_SLOTS - 1u);
-  }
-  return 0;
-}
-
 
 // Guest function addresses covered by the module's CRI CPK/audio HLE.  Call
 // targets are checked here directly so the hot dispatch path does not need a
@@ -4241,14 +4345,8 @@ static inline ColorsSdkHleHandler colors_sdk_hle_find(u32 address)
 // page 0/1 = CPK range, page 10 = audio thunks/methods, page 11 = player methods.
 static const u8 s_hle_page_mask[12] = {1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2};
 
-#define COLORS_CHUNK_BASE 0x800113C0u
-#define COLORS_CHUNK_SPAN 0x00701240u
-#define COLORS_CHUNK_SIZE 0x00004000u
-#define COLORS_CHUNK_COUNT ((COLORS_CHUNK_SPAN + COLORS_CHUNK_SIZE - 1u) / COLORS_CHUNK_SIZE)
 
-static DolRecompFunction s_chunk_fns[COLORS_CHUNK_COUNT];
-static u8 s_chunk_flags[COLORS_CHUNK_COUNT]; // bit0: sdk HLE, bit1: CPK/audio HLE
-static u8 s_sdk_hle_bits[COLORS_CHUNK_COUNT][512]; // exact 16 KiB/4-bitmap
+static uintptr_t s_chunk_entries[COLORS_CHUNK_COUNT]; // low bits: bit0 SDK HLE, bit1 CPK/audio HLE
 static bool s_chunk_fns_ready;
 
 static inline bool colors_ext_hle_call(CPUState* cpu, u32 address)
@@ -4282,33 +4380,55 @@ static inline bool colors_ext_hle_call(CPUState* cpu, u32 address)
 
 static inline __attribute__((always_inline)) bool colors_sdk_hle_try(CPUState* cpu, u32 address, u32 offset, u32 index)
 {
-  if (!g_batch_enabled || !g_sdk_hle)
-    return false;
   const u32 local = offset & (COLORS_CHUNK_SIZE - 1u);
-  const u32 bit = (local >> 2) & 0xFFFu;
-  if ((s_sdk_hle_bits[index][bit >> 3] & (u8)(1u << (bit & 7u))) == 0u)
+  const u8 id = s_sdk_hle_ids[index][local >> 2];
+  if (id == 0u)
     return false;
-  if (address - 0x80370528u < 0x98u)
-    return colors_sdk_gpr_helpers(cpu, address);
-  if (address == 0x803442B0u)
-    return colors_sdk_timebase(cpu);
-  if (address == 0x803B21C0u)
-    return colors_sdk_fixed_flag_getter(cpu);
-  if (address == 0x80366C30u)
-    return colors_hle_manual_80366c30(cpu);
-  ColorsSdkHleHandler fn = colors_sdk_hle_find(address);
+  ColorsSdkHleHandler fn = s_sdk_hle_handlers[id];
   if (!fn || !fn(cpu))
     return false;
   cpu->pc = cpu->lr & ~3u;
   return true;
 }
 
+// Called directly from optimized generated chunks for cross-chunk calls whose
+// target is an SDK HLE entry.  Returns 0 when not handled (caller falls back
+// to the normal dispatch path), 1 when handled and execution can continue in
+// the caller, and 2 when the handler handled the call but the current batch
+// must return to the chassis (exception / slow marker).
+int colors_hle_direct_call(CPUState* cpu, u32 address)
+{
+  const u32 offset = address - COLORS_CHUNK_BASE;
+  if (__builtin_expect(offset < COLORS_CHUNK_SPAN, 1))
+  {
+    const u32 index = offset >> 14;
+    const u8 id = s_sdk_hle_ids[index][(offset & (COLORS_CHUNK_SIZE - 1u)) >> 2];
+    if (__builtin_expect(id != 0u, 1))
+    {
+      ColorsSdkHleHandler fn = s_sdk_hle_handlers[id];
+      if (fn && fn(cpu))
+      {
+        cpu->pc = cpu->lr & ~3u;
+        return (cpu->exception != 0u || g_batch_slow != 0) ? 2 : 1;
+      }
+      return 0;
+    }
+    return 0;
+  }
+  if (colors_hle_direct_enabled && address == 0x800043C4u &&
+      colors_hle_at_800043c4(cpu))
+  {
+    cpu->pc = cpu->lr & ~3u;
+    return (cpu->exception != 0u || g_batch_slow != 0) ? 2 : 1;
+  }
+  return 0;
+}
+
 static inline bool colors_hle_call(CPUState* cpu, u32 address)
 {
-  if (g_batch_enabled && g_sdk_hle)
+  if (g_batch_enabled && g_sdk_hle && address == 0x800043C4u)
   {
-    ColorsSdkHleHandler fn = colors_sdk_hle_find(address);
-    if (fn && fn(cpu))
+    if (colors_hle_at_800043c4(cpu))
     {
       cpu->pc = cpu->lr & ~3u;
       return true;
@@ -4366,28 +4486,17 @@ static void colors_init_chunk_fns(void)
   for (u32 i = 0; i < COLORS_CHUNK_COUNT; ++i)
   {
     const u32 base = COLORS_CHUNK_BASE + i * COLORS_CHUNK_SIZE;
-    s_chunk_fns[i] = dolrecomp_find_original(base);
-    bool sdk_hle_chunk = false;
-    for (u32 k = 0; k < COLORS_SDK_HLE_KEY_SLOTS; ++k)
-    {
-      const u32 key = s_sdk_hle_keys[k];
-      if (key >= base && key < base + COLORS_CHUNK_SIZE)
-      {
-        const u32 off = key - base;
-        if ((off & 3u) == 0u)
-        {
-          const u32 bit = (off >> 2) & 0xFFFu;
-          s_sdk_hle_bits[i][bit >> 3] |= (u8)(1u << (bit & 7u));
-          sdk_hle_chunk = true;
-        }
-      }
-    }
-    if (sdk_hle_chunk)
-      s_chunk_flags[i] |= 1u;
+    const uintptr_t fn = (uintptr_t)dolrecomp_find_original(base);
+    const u8* ids = s_sdk_hle_ids[i];
+    u8 any = 0;
+    for (u32 k = 0; k < COLORS_CHUNK_SIZE / 4u; ++k)
+      any |= ids[k];
+    uintptr_t flags = any != 0u ? 1u : 0u;
     if (colors_range_overlaps(base, base + COLORS_CHUNK_SIZE, 0x80545000u, 0x80556000u) ||
         colors_range_overlaps(base, base + COLORS_CHUNK_SIZE, 0x805ed000u, 0x805ee000u) ||
         colors_range_overlaps(base, base + COLORS_CHUNK_SIZE, 0x805fd000u, 0x80601000u))
-      s_chunk_flags[i] |= 2u;
+      flags |= 2u;
+    s_chunk_entries[i] = fn | flags;
   }
 }
 
@@ -4395,7 +4504,7 @@ static inline DolRecompFunction colors_lookup_block(u32 address)
 {
   const u32 offset = address - COLORS_CHUNK_BASE;
   if (offset < COLORS_CHUNK_SPAN && (offset & 3u) == 0u)
-    return s_chunk_fns[offset >> 14];
+    return (DolRecompFunction)(s_chunk_entries[offset >> 14] & ~(uintptr_t)7u);
   if (address >= 0x80004000u && address < 0x80006720u &&
       ((address - 0x80004000u) & 3u) == 0u)
     return func_80004000;
@@ -4432,7 +4541,8 @@ static inline __attribute__((always_inline)) int colors_run_block_impl(CPUState*
   if (offset < COLORS_CHUNK_SPAN && (offset & 3u) == 0u)
   {
     const u32 index = offset >> 14;
-    const u8 flags = s_chunk_flags[index];
+    const uintptr_t entry = s_chunk_entries[index];
+    const u8 flags = (u8)entry & 3u;
     if (flags != 0u)
     {
       if ((flags & 1u) != 0u &&
@@ -4441,7 +4551,7 @@ static inline __attribute__((always_inline)) int colors_run_block_impl(CPUState*
       if ((flags & 2u) != 0u && colors_ext_hle_call(ctx, address))
         return 1;
     }
-    const DolRecompFunction fn = s_chunk_fns[index];
+    const DolRecompFunction fn = (DolRecompFunction)(entry & ~(uintptr_t)7u);
     if (!fn)
       return 0;
     ctx->pc = address;
@@ -4459,8 +4569,24 @@ static inline __attribute__((always_inline)) int colors_run_block_impl(CPUState*
 
 static int colors_batched_dispatch(CPUState* ctx, u32 address)
 {
+  static CPUState* s_arena_cpu;
+  static const void* s_arena_ram;
+  static const void* s_arena_exram;
+  static u32 s_arena_rs, s_arena_xs;
+  if (__builtin_expect(s_arena_cpu != ctx || s_arena_ram != (const void*)ctx->ram ||
+                       s_arena_exram != (const void*)ctx->exram ||
+                       s_arena_rs != ctx->ram_size || s_arena_xs != ctx->exram_size, 0))
+  {
+    ppc_set_fastmem_arena(ctx->ram, ctx->exram, ctx->ram_size, ctx->exram_size);
+    s_arena_cpu = ctx;
+    s_arena_ram = ctx->ram;
+    s_arena_exram = ctx->exram;
+    s_arena_rs = ctx->ram_size;
+    s_arena_xs = ctx->exram_size;
+  }
   if (!g_template_dispatch)
     return 0;
+  g_current_cpu = ctx;
   colors_audio_hle_tick(ctx);
   if (!g_batch_enabled)
   {
@@ -4480,24 +4606,41 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
 
   g_batch_slow = 0;
   colors_hooks_ensure(ctx);
+  s_batch_tb_base = start_tb;
+  s_batch_dc_base = budget;
+  s_batch_active = 1;
 
+  // Keep one running credit for the whole slice: generated loop back-edges
+  // yield to this loop once the absolute -256 threshold is crossed, so a
+  // long-running guest loop no longer needs to be re-entered every 2K cycles.
+  ctx->downcount = budget;
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_sync(ctx);
   while (blocks < max_blocks)
   {
-    // Generated blocks check their loop budget against an absolute -256
-    // threshold.  Give each chunk entry a small positive credit so inner loops
-    // can run for a useful slice before yielding back to this loop instead of
-    // paying a chunk switch/call per guest loop iteration.  The harvested
-    // per-entry charge is restored before returning to the chassis.
-    const s64 credit = 2048;
-    ctx->downcount = credit;
-    const int ok = colors_run_block_impl(ctx, pc);
-    const s64 delta = credit - ctx->downcount;
+    const s64 before = ctx->downcount;
+    const int hl = __builtin_expect(pc == COLORS_RENDER_HLE_ENTRY, 0)
+                       ? colors_render_hle_dispatch_enter(ctx, pc)
+                       : 0;
+    int ok;
+    if (hl == 1)
+    {
+      ok = 1;
+    }
+    else
+    {
+      ok = colors_run_block_impl(ctx, pc);
+      if (hl == 2)
+        colors_render_hle_guest_end(ctx, pc, false);
+    }
+    const s64 delta = before - ctx->downcount;
     spent += delta;
-    ctx->timebase += (u64)delta;
     if (!ok)
       break;
     ran = 1;
     ++blocks;
+    if (__builtin_expect(colors_render_hle_capturing, 0))
+      colors_render_hle_poll(ctx);
 
     // Stop at the kernel idle loop's post-reschedule PC so the chassis can
     // fast-forward the idle spin via CoreTiming::Idle() instead of emulating
@@ -4507,7 +4650,11 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
 
     // Stop before the chassis loses the ability to see a state change.
     if (ctx->exception || g_batch_slow)
+    {
+      if (__builtin_expect(colors_render_hle_capturing, 0))
+        colors_render_hle_poll(ctx);
       break;
+    }
     // The chassis flushes ctx->downcount into ppc.downcount once per call;
     // keep the slice short so external-interrupt and timing latency stay
     // close to the per-block baseline.
@@ -4517,10 +4664,13 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
       break;
     pc = ctx->pc;
   }
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_batch_end(ctx);
   ctx->downcount = start - spent;
   // The chassis adds the returned charge to ctx->timebase; keep that single
   // source of truth while still letting guest timebase reads advance within
-  // long batches.
+  // long batches (handlers/mftb compute it from the batch base on demand).
+  s_batch_active = 0;
   ctx->timebase = start_tb;
   colors_hle_gx_flush(ctx);
   return ran;
@@ -4602,6 +4752,15 @@ static void colors_batch_init(const StaticRecompModuleDesc* base)
   g_batch_gx = !colors_env_disabled("COLORS_BATCH_GX");
   g_sdk_hle = !colors_env_disabled("COLORS_SDK_HLE");
   g_batch_enabled = colors_batch_should_enable(base);
+  colors_hle_direct_enabled = (g_batch_enabled && g_sdk_hle) ? 1 : 0;
+  colors_render_hle_set_gx_emitter(colors_render_hle_emit_gx);
+  colors_render_hle_init(colors_hle_direct_enabled && g_batch_gx);
+  if (!g_batch_enabled || !g_sdk_hle)
+  {
+    memset(s_sdk_hle_ids, 0, sizeof(s_sdk_hle_ids));
+    for (u32 i = 0; i < COLORS_CHUNK_COUNT; ++i)
+      s_chunk_entries[i] &= ~(uintptr_t)1u;
+  }
 }
 
 COLORS_MODULE_EXPORT const StaticRecompModuleDesc* staticrecomp_get_module(void)
