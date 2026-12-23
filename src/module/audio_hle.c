@@ -1793,6 +1793,9 @@ static inline s32 ah_float_to_s32(float value)
 #endif
 }
 
+extern void colors_movie_hle_mix_audio(float* mix_l, float* mix_r, unsigned frames)
+    __attribute__((visibility("hidden")));
+
 static void ah_mix_samples(s16* out, u32 frames)
 {
   // Player master volume is already folded in via the SoundPlayer update
@@ -1829,6 +1832,7 @@ static void ah_mix_samples(s16* out, u32 frames)
   memset(mix_r, 0, (size_t)frames * sizeof(float));
   for (u32 i = 0; i < active_count; ++i)
     ah_voice_mix_block(active[i], active_gain[i], mix_l, mix_r, frames);
+  colors_movie_hle_mix_audio(mix_l, mix_r, frames);
   for (u32 f = 0; f < frames; ++f)
   {
     float l = mix_l[f], r = mix_r[f];
@@ -1955,6 +1959,12 @@ static void ah_generate_frames(u32 frames)
     if (g_pending_frames == AH_OUT_CHUNK)
       ah_flush_pending();
   }
+}
+
+unsigned long long colors_audio_hle_current_ticks(void)
+{
+  ah_init_bridge();
+  return g_ticks_fn ? (unsigned long long)g_ticks_fn() : 0ull;
 }
 
 void colors_audio_hle_tick(CPUState* cpu)

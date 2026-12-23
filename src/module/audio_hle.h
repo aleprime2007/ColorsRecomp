@@ -11,4 +11,7 @@ bool colors_audio_hle_handle(CPUState* cpu, u32 address);
 // dispatch so audio stays locked to emulated time.
 void colors_audio_hle_tick(CPUState* cpu);
 
+// Current emulated CPU/CoreTiming tick count used for pacing HLE consumers.
+unsigned long long colors_audio_hle_current_ticks(void);
+
 #endif

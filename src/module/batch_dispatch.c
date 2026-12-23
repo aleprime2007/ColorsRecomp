@@ -59,6 +59,7 @@
 #include "audio_hle.h"
 #include "cpk_hle.h"
 #include "render_hle.h"
+#include "movie_hle.h"
 #include "generated.h"
 
 #include <math.h>
@@ -4311,6 +4312,25 @@ static const struct { u32 address; ColorsSdkHleHandler fn; } s_sdk_hle_registry[
   { 0x80060180u, colors_hle_at_80060180 },
   { 0x8002e2e4u, colors_hle_at_8002e2e4 },
   { 0x805d45b8u, colors_hle_at_805d45b8 },
+  // CRI MWSFD/SFD movie player surface used by CMoviePlayer.
+  { 0x806400b8u, colors_hle_movie_calc_work },
+  { 0x8064127cu, colors_hle_movie_create },
+  { 0x80641d64u, colors_hle_movie_destroy },
+  { 0x806437e4u, colors_hle_movie_set_sync_mode },
+  { 0x80643528u, colors_hle_movie_set_audio_ch },
+  { 0x80643a78u, colors_hle_movie_set_out_vol },
+  { 0x80642c0cu, colors_hle_movie_start_fname },
+  { 0x80643108u, colors_hle_movie_pause },
+  { 0x80642f80u, colors_hle_movie_stop },
+  { 0x80643634u, colors_hle_movie_get_stat },
+  { 0x806428c0u, colors_hle_movie_get_pa_stat },
+  { 0x806439a8u, colors_hle_movie_get_time },
+  { 0x8063ce10u, colors_hle_movie_get_frame },
+  { 0x8063f3a8u, colors_hle_movie_set_out_size },
+  { 0x80645230u, colors_hle_movie_convert_frame },
+  { 0x8063d620u, colors_hle_movie_rel_frame },
+  { 0x80642030u, colors_hle_movie_init_fx },
+  { 0x8064236cu, colors_hle_movie_finish_fx },
 };
 
 static void colors_sdk_hle_add(u32 address, ColorsSdkHleHandler fn)
