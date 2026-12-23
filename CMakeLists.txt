@@ -104,6 +104,15 @@ if(NOT COLORS_RUNTIME_ONLY)
     endif()
     set(COLORS_MODULE_NAME "g${COLORS_GAME_ID}_recomp")
 
+    # Regional disc IDs for the same executable (one module build serves all
+    # supported regions).
+    set(MODERNGEKKO_REQUIRED_DISK_ID_NTSCU "SNCE8P" CACHE STRING
+        "Required NTSC-U disc ID (same executable as other Sonic Colors regions)")
+    set(MODERNGEKKO_REQUIRED_DISK_ID_PAL "SNCP8P" CACHE STRING
+        "Required PAL disc ID (same executable as other Sonic Colors regions)")
+    set(MODERNGEKKO_REQUIRED_DISK_ID_NTSCJ "SNCJ8P" CACHE STRING
+        "Required NTSC-J disc ID (same executable as other Sonic Colors regions)")
+
     # -----------------------------------------------------------------------
     # Build locations and bounded job counts.
     # -----------------------------------------------------------------------
@@ -183,6 +192,9 @@ if(NOT COLORS_RUNTIME_ONLY)
         -DMODERNGEKKO_RUNNER_OUTPUT_NAME=ColorsRecomp
         -DMODERNGEKKO_USER_DIRECTORY_NAME=ColorsRecomp
         -DMODERNGEKKO_REQUIRED_DISC_ID=${COLORS_GAME_ID}
+        -DMODERNGEKKO_REQUIRED_DISK_ID_NTSCU=${MODERNGEKKO_REQUIRED_DISK_ID_NTSCU}
+        -DMODERNGEKKO_REQUIRED_DISK_ID_PAL=${MODERNGEKKO_REQUIRED_DISK_ID_PAL}
+        -DMODERNGEKKO_REQUIRED_DISK_ID_NTSCJ=${MODERNGEKKO_REQUIRED_DISK_ID_NTSCJ}
         -DCMAKE_INSTALL_PREFIX=${COLORS_RUNTIME_BUILD_DIR}/install)
     if(CMAKE_C_COMPILER)
         list(APPEND COLORS_RUNTIME_CMAKE_ARGS
@@ -437,6 +449,25 @@ set(MODERNGEKKO_USER_DIRECTORY_NAME "ColorsRecomp" CACHE STRING
     "Frontend user directory name")
 set(MODERNGEKKO_REQUIRED_DISC_ID "" CACHE STRING
     "Required six-character disc ID for branded builds")
+set(MODERNGEKKO_REQUIRED_DISK_ID_NTSCU "SNCE8P" CACHE STRING
+    "Required NTSC-U disc ID (same executable as other Sonic Colors regions)")
+set(MODERNGEKKO_REQUIRED_DISK_ID_PAL "SNCP8P" CACHE STRING
+    "Required PAL disc ID (same executable as other Sonic Colors regions)")
+set(MODERNGEKKO_REQUIRED_DISK_ID_NTSCJ "SNCJ8P" CACHE STRING
+    "Required NTSC-J disc ID (same executable as other Sonic Colors regions)")
+set(_moderngekko_required_disc_ids "")
+foreach(_moderngekko_disc_id IN ITEMS
+        "${MODERNGEKKO_REQUIRED_DISK_ID_NTSCU}"
+        "${MODERNGEKKO_REQUIRED_DISK_ID_PAL}"
+        "${MODERNGEKKO_REQUIRED_DISK_ID_NTSCJ}")
+    if(NOT "${_moderngekko_disc_id}" STREQUAL "")
+        list(APPEND _moderngekko_required_disc_ids "${_moderngekko_disc_id}")
+    endif()
+endforeach()
+list(REMOVE_DUPLICATES _moderngekko_required_disc_ids)
+string(REPLACE ";" "," _moderngekko_required_disc_ids_csv
+       "${_moderngekko_required_disc_ids}")
+unset(_moderngekko_disc_id)
 set(MODERNGEKKO_REQUIRED_DOL_SHA256 "" CACHE STRING
     "Required extracted main DOL SHA-256")
 set(MODERNGEKKO_REQUIRED_REL_SHA256 "" CACHE STRING
@@ -567,6 +598,8 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
     target_link_libraries(core PRIVATE moderngekko_gxruntime_core)
     target_include_directories(core PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin/GXRuntime/include")
+    target_compile_definitions(core PRIVATE
+        MODERNGEKKO_REQUIRED_DISC_IDS="${_moderngekko_required_disc_ids_csv}")
     if(MODERNGEKKO_FRONTEND_SDK)
         # These two imported targets historically rely on X11 headers living
         # in the compiler's default /usr/include search path.
@@ -674,8 +707,12 @@ target_link_libraries(moderngekko_legacy PUBLIC ModernGekko::ABI fmt::fmt)
 target_compile_features(moderngekko_legacy PUBLIC cxx_std_23)
 target_include_directories(moderngekko_legacy PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/dolphin_legacy")
+target_compile_definitions(moderngekko_legacy PRIVATE
+    MODERNGEKKO_REQUIRED_DISC_IDS="${_moderngekko_required_disc_ids_csv}")
 
 target_link_libraries(moderngekko PUBLIC ModernGekko::ABI PRIVATE fmt::fmt)
+target_compile_definitions(moderngekko PRIVATE
+    MODERNGEKKO_REQUIRED_DISC_IDS="${_moderngekko_required_disc_ids_csv}")
 if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
     target_sources(moderngekko PRIVATE
         src/runtime/dolphin_runtime.cpp
@@ -810,7 +847,8 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
         OUTPUT_NAME "${MODERNGEKKO_RUNNER_OUTPUT_NAME}")
     target_compile_definitions(ColorsRecomp PRIVATE
         MODERNGEKKO_RUNNER_NAME="${MODERNGEKKO_RUNNER_OUTPUT_NAME}"
-        MODERNGEKKO_USER_DIRECTORY_NAME="${MODERNGEKKO_USER_DIRECTORY_NAME}")
+        MODERNGEKKO_USER_DIRECTORY_NAME="${MODERNGEKKO_USER_DIRECTORY_NAME}"
+        MODERNGEKKO_REQUIRED_DISC_IDS="${_moderngekko_required_disc_ids_csv}")
     if(MODERNGEKKO_DEFAULT_WINDOW_TITLE)
         target_compile_definitions(ColorsRecomp PRIVATE
             MODERNGEKKO_DEFAULT_WINDOW_TITLE="${MODERNGEKKO_DEFAULT_WINDOW_TITLE}")
@@ -902,7 +940,8 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
         MODERNGEKKO_FRONTEND_NAME="${MODERNGEKKO_FRONTEND_NAME}"
         MODERNGEKKO_RUNNER_FILENAME="${MODERNGEKKO_RUNNER_OUTPUT_NAME}"
         MODERNGEKKO_USER_DIRECTORY_NAME="${MODERNGEKKO_USER_DIRECTORY_NAME}"
-        MODERNGEKKO_LOG_FILENAME="${MODERNGEKKO_LOG_FILENAME}")
+        MODERNGEKKO_LOG_FILENAME="${MODERNGEKKO_LOG_FILENAME}"
+        MODERNGEKKO_REQUIRED_DISC_IDS="${_moderngekko_required_disc_ids_csv}")
     if(MODERNGEKKO_REQUIRED_DISC_ID)
         target_compile_definitions(moderngekko-launcher PRIVATE
             MODERNGEKKO_REQUIRED_DISC_ID="${MODERNGEKKO_REQUIRED_DISC_ID}")

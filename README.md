@@ -55,7 +55,7 @@ dropdown, or `--anti-aliasing <mode>`. `MSAAxN` uses multisampling and
 
 ## Building
 
-**NOTE 1:** To correctly build the project you need to get your original copy of Sonic Colors (SNCE8P) and extract its content into the `game` directory.
+**NOTE 1:** To correctly build the project you need to get your original copy of Sonic Colors (NTSC-U `SNCE8P`, PAL `SNCP8P`, or NTSC-J `SNCJ8P`) and extract its content into the `game` directory. The executable is identical across regions, so one module build supports all three disc IDs.
 
 **NOTE 2:** This project was built to work on Linux based OS. However, it's possible to build on Windows using Windows Subsystem for Linux (WSL).
 
@@ -108,6 +108,11 @@ does not OOM the machine):
 - **ModernGekko** in `build/moderngekko-build/` (the runner and its runtime),
 - the per-game static-recomp module `gSNCE8P_recomp.so` in
   `build/module-build/`, copied next to the runner and into `build/modules/`.
+
+The regional disc IDs are configured by `MODERNGEKKO_REQUIRED_DISK_ID_NTSCU`
+(`SNCE8P`), `MODERNGEKKO_REQUIRED_DISK_ID_PAL` (`SNCP8P`) and
+`MODERNGEKKO_REQUIRED_DISK_ID_NTSCJ` (`SNCJ8P`) in `CMakeLists.txt`. A module
+built for any of these regions is accepted for the other two.
 
 ### Step 4: Run
 ```

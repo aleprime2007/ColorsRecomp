@@ -151,10 +151,9 @@ std::vector<std::string> ModuleGameIdsFor(const std::string &disc_id) {
     ids.push_back(id);
   };
   add(disc_id);
-  if (moderngekko::IsSonicColorsDiscId(disc_id)) {
-    add("SNCE8P");
-    add("SNCP8P");
-    add("SNCJ8P");
+  if (moderngekko::IsConfiguredDiscId(disc_id)) {
+    for (const std::string_view configured : moderngekko::ConfiguredDiscIds())
+      add(std::string(configured));
   }
   return ids;
 }
@@ -393,8 +392,8 @@ int RunMain(int argc, char **argv) {
   if (!IsAcceptedDiscId(inspected.metadata->disc_id)) {
     std::cerr << "unsupported disc ID: expected "
               << MODERNGEKKO_REQUIRED_DISC_ID;
-    if (moderngekko::IsSonicColorsDiscId(MODERNGEKKO_REQUIRED_DISC_ID))
-      std::cerr << " (or SNCE8P/SNCP8P/SNCJ8P)";
+    if (moderngekko::IsConfiguredDiscId(MODERNGEKKO_REQUIRED_DISC_ID))
+      std::cerr << " (or a configured regional disc ID)";
     std::cerr << ", got " << inspected.metadata->disc_id << '\n';
     return 2;
   }
