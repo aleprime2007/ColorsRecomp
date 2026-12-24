@@ -201,10 +201,43 @@ static inline void colors_l1_write(u32 off, u64 value, u8 size)
 // --------------------------------------------------------------------------
 
 static inline void colors_hle_gx_flush(CPUState* cpu);
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+typedef unsigned short (*ColorsRuntimeMiRead16Fn)(unsigned int);
+typedef void (*ColorsRuntimeMiWrite16Fn)(unsigned int, unsigned short);
+typedef unsigned int (*ColorsRuntimeMiTimer7Fn)(void);
+typedef void (*ColorsRuntimeGxWriteBytesFn)(CPUState*, const unsigned char*, unsigned int);
+static ColorsRuntimeMiRead16Fn colors_runtime_mi_read16;
+static ColorsRuntimeMiWrite16Fn colors_runtime_mi_write16;
+static ColorsRuntimeMiTimer7Fn colors_runtime_mi_timer7;
+static ColorsRuntimeGxWriteBytesFn colors_runtime_gx_write_bytes;
+
+static void colors_resolve_runtime_hooks(void)
+{
+  HMODULE hm = GetModuleHandleA(NULL);
+  if (!hm)
+    return;
+  colors_runtime_mi_read16 =
+      (ColorsRuntimeMiRead16Fn)(void*)GetProcAddress(hm, "colors_runtime_mi_read16");
+  colors_runtime_mi_write16 =
+      (ColorsRuntimeMiWrite16Fn)(void*)GetProcAddress(hm, "colors_runtime_mi_write16");
+  colors_runtime_mi_timer7 =
+      (ColorsRuntimeMiTimer7Fn)(void*)GetProcAddress(hm, "colors_runtime_mi_timer7");
+  colors_runtime_gx_write_bytes =
+      (ColorsRuntimeGxWriteBytesFn)(void*)GetProcAddress(hm, "colors_runtime_gx_write_bytes");
+}
+#else
 extern unsigned short colors_runtime_mi_read16(unsigned int offset) __attribute__((weak));
 extern void colors_runtime_mi_write16(unsigned int offset, unsigned short value)
     __attribute__((weak));
 extern unsigned int colors_runtime_mi_timer7(void) __attribute__((weak));
+extern void colors_runtime_gx_write_bytes(CPUState* cpu, const unsigned char* data,
+                                         unsigned int len) __attribute__((weak));
+static inline void colors_resolve_runtime_hooks(void) {}
+#endif
 
 static inline bool colors_mi_offset(u32 ea, u8 size, u32* out)
 {
@@ -2763,9 +2796,6 @@ __attribute__((visibility("hidden"))) bool colors_hle_at_805d45b8(CPUState* cpu)
   return colors_sdk_pat_copy3_f64(cpu, 3u, 4u, 0, 8, 16, 0, 8, 16);
 }
 
-extern void colors_runtime_gx_write_bytes(CPUState* cpu, const unsigned char* data,
-                                         unsigned int len) __attribute__((weak));
-
 static u8 s_gx_stage[8192];
 static u32 s_gx_stage_len;
 
@@ -4790,6 +4820,7 @@ static bool colors_batch_should_enable(const StaticRecompModuleDesc* base)
 
 static void colors_batch_init(const StaticRecompModuleDesc* base)
 {
+  colors_resolve_runtime_hooks();
   g_template_dispatch = base->dispatch;
   g_batch_cycles = colors_env_long("COLORS_BATCH_CYCLES",
                                    COLORS_BATCH_CYCLES_DEFAULT,
