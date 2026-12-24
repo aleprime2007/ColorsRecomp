@@ -971,6 +971,11 @@ typedef struct
   AhLeafKind kind;
   float gain;
   u32 delay_frames;
+  u16 env_dly_ms;
+  u16 env_atk_ms;
+  u16 env_hld_ms;
+  u16 env_dcy_ms;
+  u16 env_sus;
   u16 release_ms;
   // External AAX/ADX leaf.
   AhCachedAax* aax;
@@ -1183,7 +1188,12 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
   const int cdly = ah_utf_col(t, "dlytim");
   const int cprob = ah_utf_col(t, "probability");
   const int cisset = ah_utf_col(t, "issetname");
-  const int crel = ah_utf_col(t, "eg_rel");
+  const int ceg_dly = ah_utf_col(t, "eg_dly");
+  const int ceg_atk = ah_utf_col(t, "eg_atk");
+  const int ceg_hld = ah_utf_col(t, "eg_hld");
+  const int ceg_dcy = ah_utf_col(t, "eg_dcy");
+  const int ceg_rel = ah_utf_col(t, "eg_rel");
+  const int ceg_sus = ah_utf_col(t, "eg_sus");
   const s32 syntype = ah_utf_get_i32(t, row, ctype, 0);
   const s32 cmplx = ah_utf_get_i32(t, row, ccmplx, 0);
   const s32 vol = ah_utf_get_i32(t, row, cvol, 1000);
@@ -1236,11 +1246,18 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
     memset(&leaf, 0, sizeof(leaf));
     leaf.gain = local_gain;
     leaf.delay_frames = total_delay_ms * (AH_OUT_RATE / 1000);
-    if (crel >= 0)
-    {
-      const s32 rel = ah_utf_get_i32(t, row, crel, 0);
-      leaf.release_ms = (u16)(rel < 0 ? 0 : (rel > 2000 ? 2000 : rel));
-    }
+    const s32 eg_dly = ceg_dly >= 0 ? ah_utf_get_i32(t, row, ceg_dly, 0) : 0;
+    const s32 eg_atk = ceg_atk >= 0 ? ah_utf_get_i32(t, row, ceg_atk, 0) : 0;
+    const s32 eg_hld = ceg_hld >= 0 ? ah_utf_get_i32(t, row, ceg_hld, 0) : 0;
+    const s32 eg_dcy = ceg_dcy >= 0 ? ah_utf_get_i32(t, row, ceg_dcy, 0) : 0;
+    const s32 eg_rel = ceg_rel >= 0 ? ah_utf_get_i32(t, row, ceg_rel, 0) : 0;
+    const s32 eg_sus = ceg_sus >= 0 ? ah_utf_get_i32(t, row, ceg_sus, 1000) : 1000;
+    leaf.env_dly_ms = (u16)(eg_dly < 0 ? 0 : (eg_dly > 60000 ? 60000 : eg_dly));
+    leaf.env_atk_ms = (u16)(eg_atk < 0 ? 0 : (eg_atk > 60000 ? 60000 : eg_atk));
+    leaf.env_hld_ms = (u16)(eg_hld < 0 ? 0 : (eg_hld > 60000 ? 60000 : eg_hld));
+    leaf.env_dcy_ms = (u16)(eg_dcy < 0 ? 0 : (eg_dcy > 60000 ? 60000 : eg_dcy));
+    leaf.env_sus = (u16)(eg_sus < 0 ? 0 : (eg_sus > 1000 ? 1000 : eg_sus));
+    leaf.release_ms = (u16)(eg_rel < 0 ? 0 : (eg_rel > 2000 ? 2000 : eg_rel));
     for (u8 i = 0; i < nactive && i < AH_MAX_LEAF_AISACS; ++i)
       leaf.aisac[leaf.naisac++] = active[i];
     const int cgroup = ah_utf_col(t, "vl_gname");
@@ -1571,6 +1588,7 @@ typedef struct
   s16 prev_l, prev_r;
   s16 curr_l, curr_r;
   u32 delay_frames;
+  u32 env_frame;
   u32 fade_left;
   u32 fade_total;
 
@@ -1962,6 +1980,31 @@ static float ah_leaf_aisac_gain(const AhLeafDef* leaf)
   return g;
 }
 
+static float ah_envelope_gain(const AhLeafDef* leaf, u32 frame)
+{
+  const u32 fr_per_ms = AH_OUT_RATE / 1000u;
+  u32 delay = (u32)leaf->env_dly_ms * fr_per_ms;
+  if (frame < delay)
+    return 0.0f;
+  frame -= delay;
+  const u32 attack = (u32)leaf->env_atk_ms * fr_per_ms;
+  if (frame < attack)
+    return (float)frame / (float)attack;
+  frame -= attack;
+  const u32 hold = (u32)leaf->env_hld_ms * fr_per_ms;
+  if (frame < hold)
+    return 1.0f;
+  frame -= hold;
+  const float sustain = (float)leaf->env_sus / 1000.0f;
+  const u32 decay = (u32)leaf->env_dcy_ms * fr_per_ms;
+  if (frame < decay)
+  {
+    const float t = (float)frame / (float)decay;
+    return 1.0f + (sustain - 1.0f) * t;
+  }
+  return sustain;
+}
+
 // Mix one active voice into a block of 48 kHz output frames.  Voice state stays
 // in registers across the whole block and accumulation keeps the same per-frame
 // voice order as the old frame-at-a-time mixer.
@@ -1969,6 +2012,10 @@ static void ah_voice_mix_block(AhVoice* v, float master_gain, float* mix_l,
                                float* mix_r, u32 frames)
 {
   const float voice_gain = v->leaf.gain * master_gain * ah_leaf_aisac_gain(&v->leaf);
+  const u32 env_total =
+      ((u32)v->leaf.env_dly_ms + v->leaf.env_atk_ms + v->leaf.env_hld_ms +
+       v->leaf.env_dcy_ms) *
+      (AH_OUT_RATE / 1000u);
   for (u32 f = 0; f < frames; ++f)
   {
     if (!v->active)
@@ -2039,13 +2086,15 @@ static void ah_voice_mix_block(AhVoice* v, float master_gain, float* mix_l,
       if (--v->fade_left == 0)
         fade_done = true;
     }
+    const u32 ef = v->env_frame++;
+    const float env_gain = ah_envelope_gain(&v->leaf, ef);
     const float out_l =
-        (float)(((double)v->prev_l + dl * t) / 32768.0) * voice_gain * fade;
+        (float)(((double)v->prev_l + dl * t) / 32768.0) * voice_gain * fade * env_gain;
     const float out_r =
-        (float)(((double)v->prev_r + dr * t) / 32768.0) * voice_gain * fade;
+        (float)(((double)v->prev_r + dr * t) / 32768.0) * voice_gain * fade * env_gain;
     mix_l[f] += out_l;
     mix_r[f] += out_r;
-    if (fade_done)
+    if (fade_done || (v->leaf.env_sus == 0 && env_total > 0 && ef >= env_total))
     {
       v->active = false;
       return;
