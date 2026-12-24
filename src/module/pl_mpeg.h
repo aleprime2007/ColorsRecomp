@@ -2889,6 +2889,24 @@ int plm_video_has_ended(plm_video_t *self) {
 	return plm_buffer_has_ended(self->buffer);
 }
 
+static void plm_video_update_sequence_header(plm_video_t *self);
+
+static int plm_video_seek_next_picture(plm_video_t *self) {
+	int current;
+	while ((current = plm_buffer_next_start_code(self->buffer)) != -1) {
+		if (current == PLM_START_PICTURE) {
+			return current;
+		}
+		if (current == PLM_START_SEQUENCE) {
+			plm_video_update_sequence_header(self);
+		}
+		else if (current == PLM_START_USER_DATA) {
+			plm_video_check_tmpgexs(self);
+		}
+	}
+	return -1;
+}
+
 plm_frame_t *plm_video_decode(plm_video_t *self) {
 	if (!plm_video_has_header(self)) {
 		return NULL;
@@ -2897,7 +2915,7 @@ plm_frame_t *plm_video_decode(plm_video_t *self) {
 	plm_frame_t *frame = NULL;
 	do {
 		if (self->start_code != PLM_START_PICTURE) {
-			self->start_code = plm_buffer_find_start_code(self->buffer, PLM_START_PICTURE);
+			self->start_code = plm_video_seek_next_picture(self);
 			
 			if (self->start_code == -1) {
 				// If we reached the end of the file and the previously decoded
@@ -2974,12 +2992,7 @@ int plm_video_has_header(plm_video_t *self) {
 	return TRUE;
 }
 
-int plm_video_decode_sequence_header(plm_video_t *self) {
-	int max_header_size = 64 + 2 * 64 * 8; // 64 bit header + 2x 64 byte matrix
-	if (!plm_buffer_has(self->buffer, max_header_size)) {
-		return FALSE;
-	}
-
+static int plm_video_parse_sequence_header(plm_video_t *self) {
 	self->width = plm_buffer_read(self->buffer, 12);
 	self->height = plm_buffer_read(self->buffer, 12);
 
@@ -3040,6 +3053,18 @@ int plm_video_decode_sequence_header(plm_video_t *self) {
 	self->chroma_width = self->mb_width << 3;
 	self->chroma_height = self->mb_height << 3;
 
+	return TRUE;
+}
+
+int plm_video_decode_sequence_header(plm_video_t *self) {
+	int max_header_size = 64 + 2 * 64 * 8; // 64 bit header + 2x 64 byte matrix
+	if (!plm_buffer_has(self->buffer, max_header_size)) {
+		return FALSE;
+	}
+
+	if (!plm_video_parse_sequence_header(self)) {
+		return FALSE;
+	}
 
 	// Allocate one big chunk of data for all 3 frames = 9 planes
 	size_t luma_plane_size = self->luma_width * self->luma_height;
@@ -3052,11 +3077,42 @@ int plm_video_decode_sequence_header(plm_video_t *self) {
 	plm_video_init_frame(self, &self->frame_backward, self->frames_data + frame_data_size * 2);
 
 	// Scan the following user-data block for the TMPGEnc Sofdec marker
-	// (\0TMPGEXS\0). FFmpeg treats these MPEG-1 variants as using 3 bits of
+	// ( TMPGEXS ). FFmpeg treats these MPEG-1 variants as using 3 bits of
 	// intra DC precision and an intra quantizer DC value of 1.
 	plm_video_scan_tmpgexs(self, 200);
 	self->has_sequence_header = TRUE;
 	return TRUE;
+}
+
+static void plm_video_update_sequence_header(plm_video_t *self) {
+	int max_header_size = 64 + 2 * 64 * 8; // 64 bit header + 2x 64 byte matrix
+	if (!plm_buffer_has(self->buffer, max_header_size)) {
+		return;
+	}
+
+	const int old_width = self->width;
+	const int old_height = self->height;
+	if (!plm_video_parse_sequence_header(self)) {
+		return;
+	}
+
+	if (self->width != old_width || self->height != old_height) {
+		// Resolution changed mid-stream: rebuild the reference frames.
+		PLM_FREE(self->frames_data);
+		size_t luma_plane_size = self->luma_width * self->luma_height;
+		size_t chroma_plane_size = self->chroma_width * self->chroma_height;
+		size_t frame_data_size = (luma_plane_size + 2 * chroma_plane_size);
+		self->frames_data = (uint8_t*)PLM_MALLOC(frame_data_size * 3);
+		plm_video_init_frame(self, &self->frame_current, self->frames_data + frame_data_size * 0);
+		plm_video_init_frame(self, &self->frame_forward, self->frames_data + frame_data_size * 1);
+		plm_video_init_frame(self, &self->frame_backward, self->frames_data + frame_data_size * 2);
+		self->has_reference_frame = FALSE;
+		self->picture_type = 0;
+		self->start_code = -1;
+	}
+
+	// A new sequence header may carry a new TMPGEnc marker or quant matrices.
+	plm_video_scan_tmpgexs(self, 200);
 }
 
 void plm_video_init_frame(plm_video_t *self, plm_frame_t *frame, uint8_t *base) {
