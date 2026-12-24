@@ -12,6 +12,7 @@
 #include "Core/Config/StaticRecompSettings.h"
 #include "Core/Config/WiimoteSettings.h"
 #include "Core/Core.h"
+#include "Core/CoreTiming.h"
 #include "Core/HW/GBACore.h"
 #include "Core/HW/GCPad.h"
 #include "Core/HW/GCPadEmu.h"
@@ -53,6 +54,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <fmt/format.h>
 #include <mutex>
@@ -72,6 +74,7 @@ std::string s_window_title;
 bool s_show_fps_in_title = true;
 bool s_external_ui_common = false;
 std::unique_ptr<BootSessionData> s_boot_session_data;
+std::atomic<unsigned long long> s_hle_virtual_ticks{0};
 
 struct AntiAliasingSelection {
   unsigned int samples = 1;
@@ -161,6 +164,17 @@ u32 DefaultIdlePcForGame(const std::string &game_id) {
 // image's BSS, inside runtime heap state.  That is why the code has to be
 // applied again on every VI field instead of once at boot.
 constexpr u32 COLORS_60FPS_WRITES[] = {0x808F2D97u, 0x8090DB0Bu};
+
+// The game's update step computes dt = wait_fields / float_at(0x808F2D90) and
+// stores the result at 0x808F2D98.  At the native 60 fps cadence wait_fields
+// is forced to 1 and the divisor is 60, so every update advances 1/60 s.
+// When the host drops below 60 fps, feeding wall time into that divisor keeps
+// the guest's simulation speed tied to real time instead of slowing down.
+constexpr u32 COLORS_DT_DIVISOR_ADDRESS = 0x808F2D90u;
+constexpr u32 COLORS_DT_VALUE_ADDRESS = 0x808F2D98u;
+constexpr double COLORS_DT_TICKS_PER_SECOND = 729000000.0;
+constexpr double COLORS_DT_MIN_FRAME_SECONDS = 1.0 / 60.0;
+constexpr double COLORS_DT_MAX_FRAME_SECONDS = 1.0 / 30.0;
 
 bool EnvBoolean(const char *name, bool fallback) {
   const char *raw = std::getenv(name);
@@ -839,6 +853,10 @@ void AutomationLoop(Runtime& runtime, ImplT& impl, std::stop_token stop_token)
 
 }  // namespace
 
+extern "C" unsigned long long colors_runtime_hle_virtual_ticks(void) {
+  return s_hle_virtual_ticks.load(std::memory_order_acquire);
+}
+
 struct Runtime::Impl {
   RuntimeConfig config;
   GameMetadata metadata;
@@ -855,6 +873,10 @@ struct Runtime::Impl {
   RuntimeAutomationState automation_state;
   Common::EventHook present_hook;
   Common::EventHook cheat_hook;
+  std::chrono::steady_clock::time_point last_vi_field_time{};
+  bool have_last_vi_field_time = false;
+  unsigned long long hle_virtual_ticks = 0;
+  unsigned long long delta_trace_counter = 0;
   bool automation_registered = false;
   std::jthread automation_thread;
   std::jthread input_sync_thread;
@@ -1136,6 +1158,7 @@ Runtime::~Runtime() {
   RequestStop();
   // Drop the per-field cheat write before the CPU thread/core goes away.
   m_impl->cheat_hook = {};
+  s_hle_virtual_ticks.store(0, std::memory_order_release);
   StopAutomation();
   if (m_impl->booted) {
     Core::Stop(Core::System::GetInstance());
@@ -1171,6 +1194,10 @@ void Runtime::StopAutomation() {
 }
 
 RuntimeRunResult Runtime::Run() {
+  s_hle_virtual_ticks.store(0, std::memory_order_release);
+  m_impl->have_last_vi_field_time = false;
+  m_impl->hle_virtual_ticks = 0;
+  m_impl->delta_trace_counter = 0;
   if (m_impl->running.exchange(true))
     return {RuntimeExitReason::BootFailed,
             RuntimeError{RuntimeErrorCode::InvalidState,
@@ -1214,18 +1241,72 @@ RuntimeRunResult Runtime::Run() {
   if (moderngekko::IsSonicColorsDiscId(m_impl->metadata.disc_id) &&
       Colors60FpsEnabled(m_impl->config.enable_60fps)) {
     Core::System *system = &Core::System::GetInstance();
+    Runtime::Impl *impl = m_impl.get();
+    const bool delta_time_enabled = EnvBoolean("COLORS_DELTA_TIME", true);
+    const bool delta_trace = EnvBoolean("COLORS_DELTA_TIME_TRACE", false);
     // vi_end_field_event runs on the CPU thread at the end of every VI field,
     // which is where Dolphin's own Action Replay engine applies codes.  Like
     // ApplyMemoryPatch(), skip the store when the byte already holds 1.
-    m_impl->cheat_hook = GetVideoEvents().vi_end_field_event.Register([system] {
-      Core::CPUThreadGuard guard(*system);
-      for (const u32 address : COLORS_60FPS_WRITES) {
-        if (!PowerPC::MMU::HostIsRAMAddress(guard, address))
-          continue;
-        if (PowerPC::MMU::HostRead<u8>(guard, address) != 1)
-          PowerPC::MMU::HostWrite<u8>(guard, 1, address);
-      }
-    });
+    m_impl->cheat_hook = GetVideoEvents().vi_end_field_event.Register(
+        [system, impl, delta_time_enabled, delta_trace] {
+          Core::CPUThreadGuard guard(*system);
+          for (const u32 address : COLORS_60FPS_WRITES) {
+            if (!PowerPC::MMU::HostIsRAMAddress(guard, address))
+              continue;
+            if (PowerPC::MMU::HostRead<u8>(guard, address) != 1)
+              PowerPC::MMU::HostWrite<u8>(guard, 1, address);
+          }
+          if (!delta_time_enabled)
+            return;
+
+          // Measure the real field interval.  The first field (and any gap
+          // long enough to be a pause/state-load stall) uses the nominal
+          // 60 Hz step; normal slow frames scale up to a 30 Hz step.
+          const auto now = std::chrono::steady_clock::now();
+          double field_seconds = COLORS_DT_MIN_FRAME_SECONDS;
+          if (impl->have_last_vi_field_time) {
+            const double elapsed =
+                std::chrono::duration<double>(now - impl->last_vi_field_time)
+                    .count();
+            if (elapsed > 0.0 && elapsed < 0.25)
+              field_seconds = std::clamp(elapsed,
+                                         COLORS_DT_MIN_FRAME_SECONDS,
+                                         COLORS_DT_MAX_FRAME_SECONDS);
+          }
+          impl->last_vi_field_time = now;
+          impl->have_last_vi_field_time = true;
+
+          // Audio and movie HLE consume this virtual guest tick clock instead
+          // of raw CoreTiming so their playback also tracks wall time.
+          if (impl->hle_virtual_ticks == 0)
+            impl->hle_virtual_ticks = system->GetCoreTiming().GetTicks();
+          impl->hle_virtual_ticks += static_cast<unsigned long long>(
+              std::llround(field_seconds * COLORS_DT_TICKS_PER_SECOND));
+          s_hle_virtual_ticks.store(impl->hle_virtual_ticks,
+                                    std::memory_order_release);
+
+          if (PowerPC::MMU::HostIsRAMAddress(guard,
+                                             COLORS_DT_DIVISOR_ADDRESS)) {
+            const float divisor = static_cast<float>(1.0 / field_seconds);
+            u32 bits = 0;
+            std::memcpy(&bits, &divisor, sizeof(bits));
+            PowerPC::MMU::HostWrite<u32>(guard, bits,
+                                         COLORS_DT_DIVISOR_ADDRESS);
+          }
+          if (delta_trace && (++impl->delta_trace_counter % 60u) == 0u) {
+            float guest_dt = 0.0f;
+            if (PowerPC::MMU::HostIsRAMAddress(guard,
+                                               COLORS_DT_VALUE_ADDRESS)) {
+              const u32 dt_bits =
+                  PowerPC::MMU::HostRead<u32>(guard, COLORS_DT_VALUE_ADDRESS);
+              std::memcpy(&guest_dt, &dt_bits, sizeof(guest_dt));
+            }
+            std::fprintf(stderr,
+                         "[timing] field_ms=%.2f divisor=%.2f guest_dt_ms=%.2f\n",
+                         field_seconds * 1000.0, 1.0 / field_seconds,
+                         static_cast<double>(guest_dt) * 1000.0);
+          }
+        });
     std::fprintf(stderr, "[cheat] 60 fps Action Replay code enabled (%s)\n",
                  m_impl->metadata.disc_id.c_str());
   }
@@ -1276,6 +1357,7 @@ RuntimeRunResult Runtime::Run() {
   }
   m_impl->platform->MainLoop();
   m_impl->cheat_hook = {};
+  s_hle_virtual_ticks.store(0, std::memory_order_release);
   title_thread.request_stop();
   if (title_thread.joinable())
     title_thread.join();

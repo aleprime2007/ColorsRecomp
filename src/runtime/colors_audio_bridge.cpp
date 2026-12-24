@@ -80,8 +80,16 @@ extern "C" COLORS_AUDIO_EXPORT void colors_runtime_audio_hle_submit(
   }
 }
 
+extern "C" unsigned long long colors_runtime_hle_virtual_ticks(void);
+
 extern "C" COLORS_AUDIO_EXPORT unsigned long long colors_runtime_audio_hle_ticks(void)
 {
+  // When the runtime's delta-time clock is active it advances at wall-clock
+  // speed even if guest emulation drops below 60 Hz, keeping HLE audio/movie
+  // playback synchronized with the scaled game step.
+  const unsigned long long virtual_ticks = colors_runtime_hle_virtual_ticks();
+  if (virtual_ticks != 0)
+    return virtual_ticks;
   return static_cast<unsigned long long>(
       Core::System::GetInstance().GetCoreTiming().GetTicks());
 }
