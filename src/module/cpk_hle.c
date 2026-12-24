@@ -2214,7 +2214,9 @@ static void cpk_job_apply_result(CPUState* cpu, loader_slot_t* l, cpk_job_t* j)
 #if !defined(_WIN32)
 static pthread_mutex_t g_cpk_job_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cpk_job_cond = PTHREAD_COND_INITIALIZER;
-static pthread_t g_cpk_worker_thread;
+#define CPK_WORKER_MAX 8
+static pthread_t g_cpk_worker_threads[CPK_WORKER_MAX];
+static u32 g_cpk_worker_count;
 static bool g_cpk_worker_started;
 static cpk_job_t g_cpk_jobs[CPK_MAX_JOBS];
 static u32 g_next_job_id = 1;
@@ -2255,9 +2257,26 @@ static bool cpk_async_worker_ensure(void)
 {
   if (g_cpk_worker_started)
     return true;
-  if (pthread_create(&g_cpk_worker_thread, NULL, cpk_worker_main, NULL) != 0)
+  u32 workers = 4;
+  const char* env = getenv("COLORS_CPK_WORKERS");
+  if (env && *env)
+  {
+    char* end = NULL;
+    long v = strtol(env, &end, 0);
+    if (end != env && v >= 1 && v <= CPK_WORKER_MAX)
+      workers = (u32)v;
+  }
+  u32 started = 0;
+  for (u32 i = 0; i < workers; ++i)
+  {
+    if (pthread_create(&g_cpk_worker_threads[i], NULL, cpk_worker_main, NULL) != 0)
+      break;
+    pthread_detach(g_cpk_worker_threads[i]);
+    ++started;
+  }
+  if (started == 0)
     return false;
-  pthread_detach(g_cpk_worker_thread);
+  g_cpk_worker_count = started;
   g_cpk_worker_started = true;
   return true;
 }
@@ -2294,7 +2313,10 @@ static bool cpk_job_submit(loader_slot_t* l, cpk_job_t* src)
   slot->data = NULL;
   slot->data_len = 0;
   l->async_job_id = id;
-  pthread_cond_signal(&g_cpk_job_cond);
+  if (g_cpk_worker_count > 1)
+    pthread_cond_broadcast(&g_cpk_job_cond);
+  else
+    pthread_cond_signal(&g_cpk_job_cond);
   pthread_mutex_unlock(&g_cpk_job_mutex);
   return true;
 }

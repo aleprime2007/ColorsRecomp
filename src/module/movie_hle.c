@@ -25,6 +25,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
+
 #if defined(__SSE4_1__)
 #include <tmmintrin.h>
 #include <smmintrin.h>
@@ -37,6 +41,19 @@
 #define MV_MAX_SLOTS 8
 #define MV_HANDLE_BASE 0x4D560001u
 #define MV_PATH_MAX 1024
+#define MV_VID_QUEUE 4
+
+typedef struct MvFrameBuf
+{
+  int state; // 0 free, 1 reserved, 2 queued, 3 current
+  u8* y;
+  size_t ycap;
+  u8* cr;
+  size_t crcap;
+  u8* cb;
+  size_t cbcap;
+  plm_frame_t frame;
+} MvFrameBuf;
 
 typedef struct MvSlot
 {
@@ -62,6 +79,19 @@ typedef struct MvSlot
   u32 frame_id;
   plm_frame_t cur_frame;
   u32 duration_ms;
+
+  MvFrameBuf vframes[MV_VID_QUEUE];
+  int vq[MV_VID_QUEUE];
+  u32 vq_head;
+  u32 vq_count;
+  int cur_idx;
+  bool cur_valid;
+  bool vid_eof;
+  bool vid_started;
+#if !defined(_WIN32)
+  pthread_t vid_thread;
+  bool vid_stop;
+#endif
 
   // CRI ADX movie soundtrack decoder.
   FILE* afile;
@@ -91,6 +121,194 @@ typedef struct MvSlot
 
 static MvSlot g_slots[MV_MAX_SLOTS];
 static int g_mv_trace = -1;
+
+#if !defined(_WIN32)
+static pthread_mutex_t g_mv_locks[MV_MAX_SLOTS];
+static pthread_cond_t g_mv_conds[MV_MAX_SLOTS];
+static pthread_once_t g_mv_locks_once = PTHREAD_ONCE_INIT;
+
+static void mv_locks_init_once(void)
+{
+  for (u32 i = 0; i < MV_MAX_SLOTS; ++i)
+  {
+    pthread_mutex_init(&g_mv_locks[i], NULL);
+    pthread_cond_init(&g_mv_conds[i], NULL);
+  }
+}
+
+static void mv_locks_ensure(void)
+{
+  pthread_once(&g_mv_locks_once, mv_locks_init_once);
+}
+
+static inline pthread_mutex_t* mv_slot_mutex(MvSlot* s)
+{
+  return &g_mv_locks[(u32)(s - g_slots)];
+}
+
+static inline pthread_cond_t* mv_slot_cond(MvSlot* s)
+{
+  return &g_mv_conds[(u32)(s - g_slots)];
+}
+
+#define MV_LOCK(s) pthread_mutex_lock(mv_slot_mutex(s))
+#define MV_UNLOCK(s) pthread_mutex_unlock(mv_slot_mutex(s))
+#define MV_BROADCAST(s) pthread_cond_broadcast(mv_slot_cond(s))
+#define MV_WAIT(s) pthread_cond_wait(mv_slot_cond(s), mv_slot_mutex(s))
+#else
+static void mv_locks_ensure(void) {}
+#define MV_LOCK(s) ((void)0)
+#define MV_UNLOCK(s) ((void)0)
+#define MV_BROADCAST(s) ((void)0)
+#define MV_WAIT(s) ((void)0)
+#endif
+
+static bool mv_frame_copy(MvFrameBuf* b, const plm_frame_t* f)
+{
+  const size_t ysz = (size_t)f->y.width * (size_t)f->y.height;
+  const size_t crsz = (size_t)f->cr.width * (size_t)f->cr.height;
+  const size_t cbsz = (size_t)f->cb.width * (size_t)f->cb.height;
+  if (b->ycap < ysz)
+  {
+    u8* p = (u8*)realloc(b->y, ysz);
+    if (!p)
+      return false;
+    b->y = p;
+    b->ycap = ysz;
+  }
+  if (b->crcap < crsz)
+  {
+    u8* p = (u8*)realloc(b->cr, crsz);
+    if (!p)
+      return false;
+    b->cr = p;
+    b->crcap = crsz;
+  }
+  if (b->cbcap < cbsz)
+  {
+    u8* p = (u8*)realloc(b->cb, cbsz);
+    if (!p)
+      return false;
+    b->cb = p;
+    b->cbcap = cbsz;
+  }
+  if (ysz)
+    memcpy(b->y, f->y.data, ysz);
+  if (crsz)
+    memcpy(b->cr, f->cr.data, crsz);
+  if (cbsz)
+    memcpy(b->cb, f->cb.data, cbsz);
+  b->frame = *f;
+  b->frame.y.data = b->y;
+  b->frame.cr.data = b->cr;
+  b->frame.cb.data = b->cb;
+  return true;
+}
+
+static void mv_frame_free(MvFrameBuf* b)
+{
+  free(b->y);
+  free(b->cr);
+  free(b->cb);
+  b->y = NULL;
+  b->cr = NULL;
+  b->cb = NULL;
+  b->ycap = 0;
+  b->crcap = 0;
+  b->cbcap = 0;
+  b->state = 0;
+  memset(&b->frame, 0, sizeof(b->frame));
+}
+
+#if !defined(_WIN32)
+static void* mv_video_worker_main(void* arg)
+{
+  MvSlot* s = (MvSlot*)arg;
+  for (;;)
+  {
+    int idx = -1;
+    MV_LOCK(s);
+    while (!s->vid_stop && !s->vid_eof)
+    {
+      for (u32 i = 0; i < MV_VID_QUEUE; ++i)
+      {
+        if (s->vframes[i].state == 0)
+        {
+          s->vframes[i].state = 1;
+          idx = (int)i;
+          break;
+        }
+      }
+      if (idx >= 0)
+        break;
+      MV_WAIT(s);
+    }
+    const bool stop = s->vid_stop || s->vid_eof;
+    MV_UNLOCK(s);
+    if (stop || idx < 0)
+      break;
+
+    plm_frame_t* f = plm_decode_video(s->plm);
+    if (!f)
+    {
+      MV_LOCK(s);
+      s->vframes[idx].state = 0;
+      s->vid_eof = true;
+      MV_BROADCAST(s);
+      MV_UNLOCK(s);
+      break;
+    }
+    const bool ok = mv_frame_copy(&s->vframes[idx], f);
+    MV_LOCK(s);
+    if (!ok)
+    {
+      s->vframes[idx].state = 0;
+      s->vid_eof = true;
+      MV_BROADCAST(s);
+      MV_UNLOCK(s);
+      break;
+    }
+    if (s->vid_stop)
+    {
+      s->vframes[idx].state = 0;
+      MV_BROADCAST(s);
+      MV_UNLOCK(s);
+      break;
+    }
+    s->vframes[idx].state = 2;
+    s->vq[(s->vq_head + s->vq_count) % MV_VID_QUEUE] = idx;
+    ++s->vq_count;
+    MV_BROADCAST(s);
+    MV_UNLOCK(s);
+  }
+  return NULL;
+}
+#endif
+
+static bool mv_video_start_locked(MvSlot* s)
+{
+  s->vq_head = 0;
+  s->vq_count = 0;
+  s->cur_idx = -1;
+  s->cur_valid = false;
+  s->vid_eof = false;
+  for (u32 i = 0; i < MV_VID_QUEUE; ++i)
+  {
+    s->vframes[i].state = 0;
+    memset(&s->vframes[i].frame, 0, sizeof(s->vframes[i].frame));
+  }
+#if !defined(_WIN32)
+  s->vid_stop = false;
+  s->vid_started = false;
+  if (s->plm && pthread_create(&s->vid_thread, NULL, mv_video_worker_main, s) == 0)
+  {
+    s->vid_started = true;
+    return true;
+  }
+#endif
+  s->vid_started = false;
+  return false;
+}
 
 static void mv_trace(const char* fmt, ...)
 {
@@ -299,20 +517,25 @@ static MvSlot* mv_slot_from_handle(u32 handle)
 
 static MvSlot* mv_slot_create(void)
 {
+  mv_locks_ensure();
   for (u32 i = 0; i < MV_MAX_SLOTS; ++i)
   {
-    if (!g_slots[i].used)
+    MvSlot* s = &g_slots[i];
+    MV_LOCK(s);
+    if (!s->used)
     {
-      memset(&g_slots[i], 0, sizeof(g_slots[i]));
-      g_slots[i].used = true;
-      g_slots[i].width = 640;
-      g_slots[i].height = 480;
-      g_slots[i].out_w = 640;
-      g_slots[i].out_h = 480;
-      g_slots[i].fps = 30000.0 / 1001.0;
-      g_slots[i].duration_ms = 1;
-      return &g_slots[i];
+      memset(s, 0, sizeof(*s));
+      s->width = 640;
+      s->height = 480;
+      s->out_w = 640;
+      s->out_h = 480;
+      s->fps = 30000.0 / 1001.0;
+      s->duration_ms = 1;
+      s->used = true;
+      MV_UNLOCK(s);
+      return s;
     }
+    MV_UNLOCK(s);
   }
   return NULL;
 }
@@ -341,11 +564,42 @@ static void mv_slot_stop(MvSlot* s)
 {
   if (!s)
     return;
+  mv_locks_ensure();
+#if !defined(_WIN32)
+  bool join_worker = false;
+  MV_LOCK(s);
+  if (s->vid_started)
+  {
+    s->vid_stop = true;
+    MV_BROADCAST(s);
+    join_worker = true;
+  }
+  MV_UNLOCK(s);
+  if (join_worker)
+  {
+    pthread_join(s->vid_thread, NULL);
+    MV_LOCK(s);
+    s->vid_started = false;
+    MV_UNLOCK(s);
+  }
+#endif
+  MV_LOCK(s);
   if (s->plm)
   {
     plm_destroy(s->plm);
     s->plm = NULL;
   }
+  for (u32 i = 0; i < MV_VID_QUEUE; ++i)
+    mv_frame_free(&s->vframes[i]);
+  s->vq_head = 0;
+  s->vq_count = 0;
+  s->cur_idx = -1;
+  s->cur_valid = false;
+  s->vid_eof = false;
+  s->vid_started = false;
+#if !defined(_WIN32)
+  s->vid_stop = false;
+#endif
   mv_audio_close(s);
   s->status = 0;
   s->paused = false;
@@ -353,6 +607,8 @@ static void mv_slot_stop(MvSlot* s)
   s->frame_ready = false;
   s->frame_id = 0;
   memset(&s->cur_frame, 0, sizeof(s->cur_frame));
+  MV_BROADCAST(s);
+  MV_UNLOCK(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -591,54 +847,65 @@ void colors_movie_hle_mix_audio(float* mix_l, float* mix_r, unsigned frames)
 {
   if (!mix_l || !mix_r || frames == 0)
     return;
+  mv_locks_ensure();
   for (u32 si = 0; si < MV_MAX_SLOTS; ++si)
   {
     MvSlot* s = &g_slots[si];
-    if (!s->used || s->status != 2 || s->paused || s->audio_eof || !s->afile)
-      continue;
-    if (!s->have_cur)
+    MV_LOCK(s);
+    if (s->used && s->status == 2 && !s->paused && !s->audio_eof && s->afile)
     {
-      if (!mv_adx_next_sample(s, &s->cur_l, &s->cur_r))
-        continue;
-      s->have_cur = true;
-      if (!mv_adx_next_sample(s, &s->next_l, &s->next_r))
-        s->have_next = false;
-      else
-        s->have_next = true;
-    }
-    double frac = s->audio_frac;
-    const double step = s->audio_step;
-    const float gain = (float)(s->audio_gain / 32768.0);
-    for (unsigned i = 0; i < frames; ++i)
-    {
-      float l = (float)s->cur_l;
-      float r = (float)s->cur_r;
-      if (s->have_next)
+      bool active = true;
+      if (!s->have_cur)
       {
-        l += ((float)s->next_l - l) * (float)frac;
-        r += ((float)s->next_r - r) * (float)frac;
-      }
-      mix_l[i] += l * gain;
-      mix_r[i] += r * gain;
-      frac += step;
-      while (frac >= 1.0)
-      {
-        frac -= 1.0;
-        if (!s->have_next)
+        if (!mv_adx_next_sample(s, &s->cur_l, &s->cur_r))
+          active = false;
+        else
         {
-          s->audio_eof = true;
-          frac = 0.0;
-          break;
+          s->have_cur = true;
+          if (!mv_adx_next_sample(s, &s->next_l, &s->next_r))
+            s->have_next = false;
+          else
+            s->have_next = true;
         }
-        s->cur_l = s->next_l;
-        s->cur_r = s->next_r;
-        if (!mv_adx_next_sample(s, &s->next_l, &s->next_r))
-          s->have_next = false;
       }
-      if (s->audio_eof)
-        break;
+      if (active)
+      {
+        double frac = s->audio_frac;
+        const double step = s->audio_step;
+        const float gain = (float)(s->audio_gain / 32768.0);
+        for (unsigned i = 0; i < frames; ++i)
+        {
+          float l = (float)s->cur_l;
+          float r = (float)s->cur_r;
+          if (s->have_next)
+          {
+            l += ((float)s->next_l - l) * (float)frac;
+            r += ((float)s->next_r - r) * (float)frac;
+          }
+          mix_l[i] += l * gain;
+          mix_r[i] += r * gain;
+          frac += step;
+          while (frac >= 1.0)
+          {
+            frac -= 1.0;
+            if (!s->have_next)
+            {
+              s->audio_eof = true;
+              frac = 0.0;
+              break;
+            }
+            s->cur_l = s->next_l;
+            s->cur_r = s->next_r;
+            if (!mv_adx_next_sample(s, &s->next_l, &s->next_r))
+              s->have_next = false;
+          }
+          if (s->audio_eof)
+            break;
+        }
+        s->audio_frac = frac;
+      }
     }
-    s->audio_frac = frac;
+    MV_UNLOCK(s);
   }
 }
 
@@ -826,12 +1093,18 @@ bool colors_hle_movie_init_fx(CPUState* cpu)
 bool colors_hle_movie_finish_fx(CPUState* cpu)
 {
   (void)cpu;
+  mv_locks_ensure();
   for (u32 i = 0; i < MV_MAX_SLOTS; ++i)
   {
-    if (g_slots[i].used)
+    MV_LOCK(&g_slots[i]);
+    const bool used = g_slots[i].used;
+    MV_UNLOCK(&g_slots[i]);
+    if (used)
     {
       mv_slot_stop(&g_slots[i]);
+      MV_LOCK(&g_slots[i]);
       g_slots[i].used = false;
+      MV_UNLOCK(&g_slots[i]);
     }
   }
   return true;
@@ -846,6 +1119,7 @@ bool colors_hle_movie_create(CPUState* cpu)
     cpu->gpr[3] = 0;
     return true;
   }
+  MV_LOCK(s);
   if (cprm)
   {
     const u8* p = mv_ptr(cpu, cprm, 16u);
@@ -860,8 +1134,10 @@ bool colors_hle_movie_create(CPUState* cpu)
     }
   }
   const u32 idx = (u32)(s - g_slots);
+  const int out_w = s->out_w, out_h = s->out_h;
+  MV_UNLOCK(s);
   cpu->gpr[3] = MV_HANDLE_BASE + idx;
-  mv_trace("[mv] create handle=%08X out=%dx%d\n", cpu->gpr[3], s->out_w, s->out_h);
+  mv_trace("[mv] create handle=%08X out=%dx%d\n", cpu->gpr[3], out_w, out_h);
   cpu->downcount -= 256;
   return true;
 }
@@ -873,7 +1149,9 @@ bool colors_hle_movie_destroy(CPUState* cpu)
   {
     mv_trace("[mv] destroy handle=%08X\n", cpu->gpr[3]);
     mv_slot_stop(s);
+    MV_LOCK(s);
     s->used = false;
+    MV_UNLOCK(s);
   }
   cpu->gpr[3] = 0;
   cpu->downcount -= 64;
@@ -884,7 +1162,11 @@ bool colors_hle_movie_set_sync_mode(CPUState* cpu)
 {
   MvSlot* s = mv_slot_from_handle(cpu->gpr[3]);
   if (s)
+  {
+    MV_LOCK(s);
     s->sync_mode = (int)(s32)cpu->gpr[4];
+    MV_UNLOCK(s);
+  }
   mv_trace("[mv] set_sync_mode h=%08X mode=%d\n", cpu->gpr[3], (int)(s32)cpu->gpr[4]);
   cpu->downcount -= 8;
   return true;
@@ -894,7 +1176,11 @@ bool colors_hle_movie_set_audio_ch(CPUState* cpu)
 {
   MvSlot* s = mv_slot_from_handle(cpu->gpr[3]);
   if (s)
+  {
+    MV_LOCK(s);
     s->audio_ch = (int)(s32)cpu->gpr[4];
+    MV_UNLOCK(s);
+  }
   mv_trace("[mv] set_audio_ch h=%08X ch=%d\n", cpu->gpr[3], (int)(s32)cpu->gpr[4]);
   cpu->downcount -= 8;
   return true;
@@ -905,8 +1191,10 @@ bool colors_hle_movie_set_out_vol(CPUState* cpu)
   MvSlot* s = mv_slot_from_handle(cpu->gpr[3]);
   if (s)
   {
+    MV_LOCK(s);
     s->vol_db = (int)(s32)cpu->gpr[4];
     s->audio_gain = 0.72 * pow(10.0, (double)s->vol_db / 20.0);
+    MV_UNLOCK(s);
   }
   mv_trace("[mv] set_out_vol h=%08X vol=%d\n", cpu->gpr[3], (int)(s32)cpu->gpr[4]);
   cpu->downcount -= 8;
@@ -919,16 +1207,17 @@ bool colors_hle_movie_pause(CPUState* cpu)
   if (s)
   {
     const bool pause = cpu->gpr[4] != 0u;
+    const u64 now = mv_now_ticks(cpu);
     mv_trace("[mv] pause h=%08X value=%u\n", cpu->gpr[3], (unsigned)cpu->gpr[4]);
+    MV_LOCK(s);
     if (pause && !s->paused)
     {
       s->paused = true;
       s->pause_active = true;
-      s->pause_start_tick = mv_now_ticks(cpu);
+      s->pause_start_tick = now;
     }
     else if (!pause && s->paused)
     {
-      const u64 now = mv_now_ticks(cpu);
       if (s->pause_active && now > s->pause_start_tick)
       {
         const u64 delta = now - s->pause_start_tick;
@@ -938,6 +1227,8 @@ bool colors_hle_movie_pause(CPUState* cpu)
       s->paused = false;
       s->pause_active = false;
     }
+    MV_BROADCAST(s);
+    MV_UNLOCK(s);
   }
   cpu->downcount -= 16;
   return true;
@@ -954,7 +1245,9 @@ bool colors_hle_movie_start_fname(CPUState* cpu)
   char path[512];
   if (!mv_guest_read_string(cpu, cpu->gpr[4], path, sizeof(path)))
   {
+    MV_LOCK(s);
     s->status = 4;
+    MV_UNLOCK(s);
     cpu->gpr[3] = 0;
     return true;
   }
@@ -962,7 +1255,9 @@ bool colors_hle_movie_start_fname(CPUState* cpu)
   if (!mv_resolve_path(path, host, sizeof(host)))
   {
     mv_trace("[mv] start '%s' -> file not found\n", path);
+    MV_LOCK(s);
     s->status = 4;
+    MV_UNLOCK(s);
     cpu->gpr[3] = 0;
     return true;
   }
@@ -971,7 +1266,9 @@ bool colors_hle_movie_start_fname(CPUState* cpu)
   if (!plm)
   {
     mv_trace("[mv] start '%s' -> plm open failed\n", host);
+    MV_LOCK(s);
     s->status = 4;
+    MV_UNLOCK(s);
     cpu->gpr[3] = 0;
     return true;
   }
@@ -980,34 +1277,47 @@ bool colors_hle_movie_start_fname(CPUState* cpu)
   const int w = plm_get_width(plm);
   const int h = plm_get_height(plm);
   double fps = plm_get_framerate(plm);
+  if (fps <= 1.0 || fps >= 240.0)
+    fps = 30000.0 / 1001.0;
+  double dur = plm_get_duration(plm);
+  u32 duration_ms = 0;
+  if (dur > 0.0 && dur < 3600.0)
+    duration_ms = (u32)(dur * 1000.0 + 0.5);
+  if (duration_ms == 0)
+    duration_ms = 1;
+  u64 frame_period_ticks = (u64)(MV_TICKS_PER_SECOND / fps + 0.5);
+  if (frame_period_ticks < 1000000ull)
+    frame_period_ticks = 1000000ull;
+  FILE* afile = fopen(host, "rb");
+  const u64 start_tick = mv_now_ticks(cpu);
+  int sw = 0, sh = 0, sdur = 0;
+  double sfps = 0.0;
+
+  mv_locks_ensure();
+  MV_LOCK(s);
   if (w > 0)
     s->width = w;
   if (h > 0)
     s->height = h;
-  if (fps > 1.0 && fps < 240.0)
-    s->fps = fps;
-  else
-    s->fps = 30000.0 / 1001.0;
-  double dur = plm_get_duration(plm);
-  if (dur > 0.0 && dur < 3600.0)
-    s->duration_ms = (u32)(dur * 1000.0 + 0.5);
-  else
-    s->duration_ms = 1;
-  if (s->duration_ms == 0)
-    s->duration_ms = 1;
-  s->frame_period_ticks = (u64)(MV_TICKS_PER_SECOND / s->fps + 0.5);
-  if (s->frame_period_ticks < 1000000ull)
-    s->frame_period_ticks = 1000000ull;
-  s->plm = plm;
-  s->start_tick = mv_now_ticks(cpu);
-  s->next_due_tick = s->start_tick;
+  s->fps = fps;
+  s->duration_ms = duration_ms;
+  s->frame_period_ticks = frame_period_ticks;
+  s->start_tick = start_tick;
+  s->next_due_tick = start_tick;
   s->paused_accum = 0;
   s->pause_active = false;
   s->paused = false;
   s->frame_ready = false;
   s->frame_id = 0;
+  s->vq_head = 0;
+  s->vq_count = 0;
+  s->cur_idx = -1;
+  s->cur_valid = false;
+  s->vid_eof = false;
+  memset(&s->cur_frame, 0, sizeof(s->cur_frame));
+  s->plm = plm;
   s->status = 2;
-  s->afile = fopen(host, "rb");
+  s->afile = afile;
   s->adx_ready = false;
   s->audio_eof = false;
   s->adx_pkt_len = 0;
@@ -1020,8 +1330,15 @@ bool colors_hle_movie_start_fname(CPUState* cpu)
   s->audio_frac = 0.0;
   s->audio_step = 1.0;
   s->audio_gain = 0.72 * pow(10.0, (double)s->vol_db / 20.0);
+  mv_video_start_locked(s);
+  sw = s->width;
+  sh = s->height;
+  sdur = (int)s->duration_ms;
+  sfps = s->fps;
+  MV_BROADCAST(s);
+  MV_UNLOCK(s);
   mv_trace("[mv] start '%s' fps=%.4f dur=%ums %dx%d host=%s\n",
-           path, s->fps, s->duration_ms, s->width, s->height, host);
+           path, sfps, sdur, sw, sh, host);
   cpu->gpr[3] = 0;
   cpu->downcount -= 4096;
   return true;
@@ -1030,7 +1347,14 @@ bool colors_hle_movie_start_fname(CPUState* cpu)
 bool colors_hle_movie_get_stat(CPUState* cpu)
 {
   MvSlot* s = mv_slot_from_handle(cpu->gpr[3]);
-  cpu->gpr[3] = s ? (u32)s->status : 0u;
+  u32 value = 0;
+  if (s)
+  {
+    MV_LOCK(s);
+    value = (u32)s->status;
+    MV_UNLOCK(s);
+  }
+  cpu->gpr[3] = value;
   cpu->downcount -= 16;
   return true;
 }
@@ -1038,7 +1362,14 @@ bool colors_hle_movie_get_stat(CPUState* cpu)
 bool colors_hle_movie_get_pa_stat(CPUState* cpu)
 {
   MvSlot* s = mv_slot_from_handle(cpu->gpr[3]);
-  cpu->gpr[3] = (s && s->status == 2 && !s->paused) ? 0u : 1u;
+  u32 value = 1u;
+  if (s)
+  {
+    MV_LOCK(s);
+    value = (s->status == 2 && !s->paused) ? 0u : 1u;
+    MV_UNLOCK(s);
+  }
+  cpu->gpr[3] = value;
   cpu->downcount -= 16;
   return true;
 }
@@ -1061,15 +1392,27 @@ bool colors_hle_movie_get_time(CPUState* cpu)
   MvSlot* s = mv_slot_from_handle(cpu->gpr[3]);
   const u32 pa = cpu->gpr[4];
   const u32 pb = cpu->gpr[5];
-  if (s && (s->status == 2 || s->status == 3))
+  if (s)
   {
     const u64 now = mv_now_ticks(cpu);
-    u64 media = mv_media_ticks(s, now);
-    u64 ms = media * 1000ull / (u64)MV_TICKS_PER_SECOND;
-    if (ms > s->duration_ms)
-      ms = s->duration_ms;
-    mv_guest_write32(cpu, pa, (u32)ms);
-    mv_guest_write32(cpu, pb, s->duration_ms ? s->duration_ms : 1u);
+    MV_LOCK(s);
+    if (s->status == 2 || s->status == 3)
+    {
+      u64 media = mv_media_ticks(s, now);
+      u64 ms = media * 1000ull / (u64)MV_TICKS_PER_SECOND;
+      if (ms > s->duration_ms)
+        ms = s->duration_ms;
+      mv_guest_write32(cpu, pa, (u32)ms);
+      mv_guest_write32(cpu, pb, s->duration_ms ? s->duration_ms : 1u);
+    }
+    else
+    {
+      if (pa)
+        mv_guest_write32(cpu, pa, 0);
+      if (pb)
+        mv_guest_write32(cpu, pb, 0);
+    }
+    MV_UNLOCK(s);
   }
   else
   {
@@ -1089,10 +1432,12 @@ bool colors_hle_movie_set_out_size(CPUState* cpu)
   {
     const u32 pitch = cpu->gpr[4];
     const u32 h = cpu->gpr[5];
+    MV_LOCK(s);
     if (pitch && (pitch & 3u) == 0u && pitch <= 7680u)
       s->out_w = (int)(pitch >> 2);
     if (h >= 16u && h <= 1200u)
       s->out_h = (int)h;
+    MV_UNLOCK(s);
   }
   cpu->downcount -= 8;
   return true;
@@ -1104,50 +1449,91 @@ bool colors_hle_movie_get_frame(CPUState* cpu)
   const u32 id_ptr = cpu->gpr[4];
   const u32 info_ptr = cpu->gpr[5];
   u32 ret = 0;
-  if (s && s->status == 2 && !s->paused && s->plm)
+  if (s)
   {
-    const u64 now = mv_now_ticks(cpu);
-    if (now >= s->next_due_tick)
+    mv_locks_ensure();
+    MV_LOCK(s);
+    if (s->status == 2 && !s->paused && s->plm)
     {
-      plm_frame_t* f = plm_decode_video(s->plm);
-      if (!f)
+      const u64 now = mv_now_ticks(cpu);
+      if (now >= s->next_due_tick)
       {
-        if (s->status != 3)
-          mv_trace("[mv] end h=%08X frame_id=%u\n", cpu->gpr[3], s->frame_id);
-        s->status = 3;
-        s->frame_ready = false;
-      }
-      else
-      {
-        s->cur_frame = *f;
-        s->frame_ready = true;
-        ++s->frame_id;
-        if (s->frame_id == 0)
-          ++s->frame_id;
-        if (id_ptr)
-          mv_guest_write32(cpu, id_ptr, s->frame_id);
-        if (info_ptr)
+        bool have = false;
+        if (!s->vid_started)
         {
-          u8* info = mv_ptr(cpu, info_ptr, 168u);
-          if (info)
+          plm_frame_t* f = plm_decode_video(s->plm);
+          if (!f)
           {
-            memset(info, 0, 168u);
-            info[12] = (u8)(f->width >> 24);
-            info[13] = (u8)(f->width >> 16);
-            info[14] = (u8)(f->width >> 8);
-            info[15] = (u8)f->width;
-            info[16] = (u8)(f->height >> 24);
-            info[17] = (u8)(f->height >> 16);
-            info[18] = (u8)(f->height >> 8);
-            info[19] = (u8)f->height;
+            mv_trace("[mv] end h=%08X frame_id=%u\n", cpu->gpr[3], s->frame_id);
+            s->status = 3;
+            s->frame_ready = false;
+          }
+          else
+          {
+            s->cur_frame = *f;
+            s->frame_ready = true;
+            have = true;
           }
         }
-        s->next_due_tick += s->frame_period_ticks;
-        if (s->next_due_tick <= now)
-          s->next_due_tick = now + s->frame_period_ticks;
-        ret = 1;
+        else
+        {
+          while (s->vq_count == 0 && !s->vid_eof && s->status == 2 && !s->paused)
+            MV_WAIT(s);
+          if (s->vq_count > 0)
+          {
+            const int idx = s->vq[s->vq_head];
+            s->vq_head = (s->vq_head + 1u) % MV_VID_QUEUE;
+            --s->vq_count;
+            if (s->cur_valid)
+              s->vframes[s->cur_idx].state = 0;
+            s->vframes[idx].state = 3;
+            s->cur_idx = idx;
+            s->cur_valid = true;
+            s->cur_frame = s->vframes[idx].frame;
+            s->frame_ready = true;
+            have = true;
+            MV_BROADCAST(s);
+          }
+          else if (s->vid_eof)
+          {
+            mv_trace("[mv] end h=%08X frame_id=%u\n", cpu->gpr[3], s->frame_id);
+            s->status = 3;
+            s->frame_ready = false;
+          }
+        }
+        if (have)
+        {
+          ++s->frame_id;
+          if (s->frame_id == 0)
+            ++s->frame_id;
+          if (id_ptr)
+            mv_guest_write32(cpu, id_ptr, s->frame_id);
+          if (info_ptr)
+          {
+            u8* info = mv_ptr(cpu, info_ptr, 168u);
+            if (info)
+            {
+              memset(info, 0, 168u);
+              const unsigned int fw = s->cur_frame.width;
+              const unsigned int fh = s->cur_frame.height;
+              info[12] = (u8)(fw >> 24);
+              info[13] = (u8)(fw >> 16);
+              info[14] = (u8)(fw >> 8);
+              info[15] = (u8)fw;
+              info[16] = (u8)(fh >> 24);
+              info[17] = (u8)(fh >> 16);
+              info[18] = (u8)(fh >> 8);
+              info[19] = (u8)fh;
+            }
+          }
+          s->next_due_tick += s->frame_period_ticks;
+          if (s->next_due_tick <= now)
+            s->next_due_tick = now + s->frame_period_ticks;
+          ret = 1;
+        }
       }
     }
+    MV_UNLOCK(s);
   }
   cpu->gpr[3] = ret;
   cpu->downcount -= 64;
@@ -1158,13 +1544,18 @@ bool colors_hle_movie_convert_frame(CPUState* cpu)
 {
   MvSlot* s = mv_slot_from_handle(cpu->gpr[3]);
   const u32 outbuf = cpu->gpr[5];
-  if (s && s->frame_ready && outbuf)
+  if (s)
   {
-    const int w = s->out_w > 0 ? s->out_w : s->width;
-    const int h = s->out_h > 0 ? s->out_h : s->height;
-    u8* dst = mv_ptr(cpu, outbuf, (u32)(w * h * 4));
-    if (dst)
-      mv_convert_frame_tiled(&s->cur_frame, dst, w, h);
+    MV_LOCK(s);
+    if (s->frame_ready && outbuf)
+    {
+      const int w = s->out_w > 0 ? s->out_w : s->width;
+      const int h = s->out_h > 0 ? s->out_h : s->height;
+      u8* dst = mv_ptr(cpu, outbuf, (u32)(w * h * 4));
+      if (dst)
+        mv_convert_frame_tiled(&s->cur_frame, dst, w, h);
+    }
+    MV_UNLOCK(s);
   }
   cpu->downcount -= 64;
   return true;
@@ -1175,8 +1566,17 @@ bool colors_hle_movie_rel_frame(CPUState* cpu)
   MvSlot* s = mv_slot_from_handle(cpu->gpr[3]);
   if (s)
   {
+    MV_LOCK(s);
+    if (s->cur_valid)
+    {
+      s->vframes[s->cur_idx].state = 0;
+      s->cur_idx = -1;
+      s->cur_valid = false;
+    }
     s->frame_ready = false;
     memset(&s->cur_frame, 0, sizeof(s->cur_frame));
+    MV_BROADCAST(s);
+    MV_UNLOCK(s);
   }
   cpu->downcount -= 8;
   return true;

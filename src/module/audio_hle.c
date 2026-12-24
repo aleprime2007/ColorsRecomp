@@ -34,10 +34,18 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <pthread.h>
 extern void colors_runtime_audio_hle_submit(const short* samples, unsigned frames)
     __attribute__((weak));
 extern void colors_runtime_audio_hle_active(unsigned active) __attribute__((weak));
 extern unsigned long long colors_runtime_audio_hle_ticks(void) __attribute__((weak));
+static pthread_mutex_t g_ah_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define AH_LOCK() pthread_mutex_lock(&g_ah_mutex)
+#define AH_UNLOCK() pthread_mutex_unlock(&g_ah_mutex)
+#endif
+#ifndef AH_LOCK
+#define AH_LOCK() ((void)0)
+#define AH_UNLOCK() ((void)0)
 #endif
 
 #ifndef M_PI
@@ -1961,6 +1969,137 @@ static void ah_generate_frames(u32 frames)
   }
 }
 
+// ---------------------------------------------------------------------------
+// Dedicated audio mixing worker.
+//
+// The guest CPU thread only queues sample-count requests and drains finished
+// PCM from the ring; ADPCM/ADX decoding, voice mixing/resampling and movie
+// audio mixing happen on this worker.
+// ---------------------------------------------------------------------------
+
+#if !defined(_WIN32)
+#define AH_RING_FRAMES 32768u
+#define AH_REQ_BATCH 128u
+static s16 g_ah_ring[AH_RING_FRAMES * 2];
+static u32 g_ah_ring_read;
+static u32 g_ah_ring_write;
+static u32 g_ah_req_frames;
+static u32 g_ah_req_local;
+static pthread_mutex_t g_ah_io_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_ah_req_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_ah_space_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t g_ah_worker_thread;
+static bool g_ah_worker_started;
+static bool g_ah_worker_failed;
+
+static void* ah_audio_worker_main(void* arg)
+{
+  (void)arg;
+  for (;;)
+  {
+    u32 take = 0;
+    u32 write_pos = 0;
+    pthread_mutex_lock(&g_ah_io_mutex);
+    for (;;)
+    {
+      u32 req = g_ah_req_frames;
+      if (req > AH_OUT_CHUNK)
+        req = AH_OUT_CHUNK;
+      if (req == 0u)
+      {
+        pthread_cond_wait(&g_ah_req_cond, &g_ah_io_mutex);
+        continue;
+      }
+      const u32 used = g_ah_ring_write - g_ah_ring_read;
+      if (used >= AH_RING_FRAMES || AH_RING_FRAMES - used < req)
+      {
+        pthread_cond_wait(&g_ah_space_cond, &g_ah_io_mutex);
+        continue;
+      }
+      take = req;
+      g_ah_req_frames -= take;
+      write_pos = g_ah_ring_write;
+      break;
+    }
+    pthread_mutex_unlock(&g_ah_io_mutex);
+
+    s16 mixed[AH_OUT_CHUNK * 2];
+    AH_LOCK();
+    ah_mix_samples(mixed, take);
+    AH_UNLOCK();
+
+    pthread_mutex_lock(&g_ah_io_mutex);
+    for (u32 i = 0; i < take; ++i)
+    {
+      const u32 p = (write_pos + i) % AH_RING_FRAMES;
+      g_ah_ring[p * 2u + 0u] = mixed[i * 2u + 0u];
+      g_ah_ring[p * 2u + 1u] = mixed[i * 2u + 1u];
+    }
+    __atomic_store_n(&g_ah_ring_write, write_pos + take, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_ah_io_mutex);
+  }
+  return NULL;
+}
+
+static bool ah_audio_worker_ensure(void)
+{
+  if (g_ah_worker_started)
+    return true;
+  if (g_ah_worker_failed)
+    return false;
+  const char* sync_env = getenv("COLORS_AUDIO_HLE_SYNC");
+  if (sync_env && *sync_env && *sync_env != '0')
+  {
+    g_ah_worker_failed = true;
+    return false;
+  }
+  if (pthread_create(&g_ah_worker_thread, NULL, ah_audio_worker_main, NULL) != 0)
+  {
+    g_ah_worker_failed = true;
+    return false;
+  }
+  pthread_detach(g_ah_worker_thread);
+  g_ah_worker_started = true;
+  return true;
+}
+
+static void ah_audio_drain_ring(void)
+{
+  for (;;)
+  {
+    if (__atomic_load_n(&g_ah_ring_write, __ATOMIC_ACQUIRE) == g_ah_ring_read)
+      break;
+    s16 out[4096 * 2];
+    u32 take = 0;
+    pthread_mutex_lock(&g_ah_io_mutex);
+    const u32 avail =
+        __atomic_load_n(&g_ah_ring_write, __ATOMIC_ACQUIRE) - g_ah_ring_read;
+    if (avail == 0u)
+    {
+      pthread_mutex_unlock(&g_ah_io_mutex);
+      break;
+    }
+    take = avail > 4096u ? 4096u : avail;
+    for (u32 i = 0; i < take; ++i)
+    {
+      const u32 p = (g_ah_ring_read + i) % AH_RING_FRAMES;
+      out[i * 2u + 0u] = g_ah_ring[p * 2u + 0u];
+      out[i * 2u + 1u] = g_ah_ring[p * 2u + 1u];
+    }
+    g_ah_ring_read += take;
+    pthread_cond_broadcast(&g_ah_space_cond);
+    pthread_mutex_unlock(&g_ah_io_mutex);
+    if (g_submit_fn)
+      ah_submit(out, take);
+    if (g_raw_dump)
+    {
+      fwrite(out, sizeof(s16), (size_t)take * 2u, g_raw_dump);
+      fflush(g_raw_dump);
+    }
+  }
+}
+#endif
+
 unsigned long long colors_audio_hle_current_ticks(void)
 {
   ah_init_bridge();
@@ -1996,7 +2135,29 @@ void colors_audio_hle_tick(CPUState* cpu)
   g_sample_accum -= (double)n;
   if (n > 8192)
     n = 8192;
+#if !defined(_WIN32)
+  if (ah_audio_worker_ensure())
+  {
+    g_ah_req_local += n;
+    if (g_ah_req_local >= AH_REQ_BATCH)
+    {
+      if (g_ah_req_local > AH_RING_FRAMES)
+        g_ah_req_local = AH_RING_FRAMES;
+      pthread_mutex_lock(&g_ah_io_mutex);
+      if (g_ah_req_frames + g_ah_req_local > AH_RING_FRAMES)
+        g_ah_req_frames = AH_RING_FRAMES - g_ah_req_local;
+      g_ah_req_frames += g_ah_req_local;
+      g_ah_req_local = 0u;
+      pthread_cond_signal(&g_ah_req_cond);
+      pthread_mutex_unlock(&g_ah_io_mutex);
+    }
+    ah_audio_drain_ring();
+    return;
+  }
+#endif
+  AH_LOCK();
   ah_generate_frames(n);
+  AH_UNLOCK();
 }
 
 // ---------------------------------------------------------------------------
@@ -2080,6 +2241,7 @@ bool colors_audio_hle_handle(CPUState* cpu, u32 address)
   if (!m)
     return false;
 
+  AH_LOCK();
   u32 primary = cpu->gpr[3];
   if (m->thunk && primary >= 0x7FCu)
     primary -= 0x7FCu;
@@ -2236,5 +2398,6 @@ bool colors_audio_hle_handle(CPUState* cpu, u32 address)
   }
   cpu->gpr[3] = ret;
   cpu->pc = cpu->lr;
+  AH_UNLOCK();
   return true;
 }

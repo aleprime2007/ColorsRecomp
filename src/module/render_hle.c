@@ -18,6 +18,8 @@
 
 #include "render_hle.h"
 
+#include "hle_parallel.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -122,15 +124,8 @@ static inline u64 colors_render_hash_finish(u64 h)
   return h ^ (h >> 32);
 }
 
-static inline u64 colors_render_hash_region(CPUState* ctx, u32 addr, u32 len,
-                                            u64 h, bool* ok)
+static inline u64 colors_render_hash_ptr(const u8* p, u32 len, u64 h)
 {
-  const u8* p = colors_render_ptr(ctx, addr, len);
-  if (!p)
-  {
-    *ok = false;
-    return h;
-  }
   u32 i = 0;
 #ifdef COLORS_RENDER_AVX2
   if (len >= 128u)
@@ -208,9 +203,45 @@ static inline u64 colors_render_hash_region(CPUState* ctx, u32 addr, u32 len,
   return h0 ^ (h0 >> 32);
 }
 
+#define COLORS_RENDER_HASH_SEGS 16u
+#define COLORS_RENDER_HASH_CHUNKS 64u
+#define COLORS_RENDER_HASH_CHUNK 8192u
+#define COLORS_RENDER_HASH_PAR_MIN (32u * 1024u)
+
+typedef struct
+{
+  const u8* p;
+  u32 len;
+} ColorsRenderHashSeg;
+
+typedef struct
+{
+  const u8* p;
+  u32 len;
+} ColorsRenderHashChunk;
+
+typedef struct
+{
+  ColorsRenderHashChunk chunks[COLORS_RENDER_HASH_CHUNKS];
+  u64 hashes[COLORS_RENDER_HASH_CHUNKS];
+  u32 count;
+  u64 seed;
+} ColorsRenderHashJob;
+
+static void colors_render_hash_task(void* user, u32 task, u32 worker)
+{
+  (void)worker;
+  ColorsRenderHashJob* job = (ColorsRenderHashJob*)user;
+  const ColorsRenderHashChunk* c = &job->chunks[task];
+  const u64 seed = job->seed ^
+                   ((u64)(task + 1u) * 0x9E3779B97F4A7C15ull);
+  job->hashes[task] = colors_render_hash_ptr(c->p, c->len, seed);
+}
+
 // The renderer's mutable global state lives in a small number of fixed areas
 // plus the GX shadow block pointed to by the small-data slot at r2-888.  The
-// resource blocks and the immediate arguments are hashed in full.
+// resource blocks and the immediate arguments are hashed in full.  Large input
+// sets split into chunks across the persistent HLE worker pool.
 static bool colors_render_hash_inputs(CPUState* ctx, u64* out)
 {
   u64 h = 1469598103934665603ull;
@@ -223,11 +254,25 @@ static bool colors_render_hash_inputs(CPUState* ctx, u64* out)
   h = colors_render_hash_word(h, ctx->gpr[10]);
   h = colors_render_hash_word(h, ctx->gpr[1]);
 
-  bool ok = true;
   const u32 mat_ptr = colors_render_guest_read32(ctx, ctx->gpr[3]);
   const u32 shp_ptr = colors_render_guest_read32(ctx, ctx->gpr[4]);
   h = colors_render_hash_word(h, mat_ptr);
   h = colors_render_hash_word(h, shp_ptr);
+
+  ColorsRenderHashSeg segs[COLORS_RENDER_HASH_SEGS];
+  u32 nseg = 0;
+  u32 total_len = 0;
+#define COLORS_RENDER_ADD_SEG(ptr_, len_)                                      \
+  do                                                                           \
+  {                                                                            \
+    if ((len_) != 0u)                                                          \
+    {                                                                          \
+      segs[nseg].p = (ptr_);                                                   \
+      segs[nseg].len = (u32)(len_);                                            \
+      ++nseg;                                                                  \
+      total_len += (u32)(len_);                                                \
+    }                                                                          \
+  } while (0)
 
   if (mat_ptr)
   {
@@ -258,29 +303,57 @@ static bool colors_render_hash_inputs(CPUState* ctx, u64* out)
       }
     }
     h = colors_render_hash_word(h, size);
-    h = colors_render_hash_region(ctx, mat_ptr, size, h, &ok);
+    COLORS_RENDER_ADD_SEG(mp, size);
   }
   if (shp_ptr)
   {
     const u32 size = colors_render_guest_read32(ctx, shp_ptr);
     if (size == 0u || size > 0x10000u)
       return false;
+    const u8* sp = colors_render_ptr(ctx, shp_ptr, size);
+    if (!sp)
+      return false;
     h = colors_render_hash_word(h, size);
-    h = colors_render_hash_region(ctx, shp_ptr, size, h, &ok);
+    COLORS_RENDER_ADD_SEG(sp, size);
   }
   if (args[2])
-    h = colors_render_hash_region(ctx, args[2], 48u, h, &ok);
+  {
+    const u8* p = colors_render_ptr(ctx, args[2], 48u);
+    if (!p)
+      return false;
+    COLORS_RENDER_ADD_SEG(p, 48u);
+  }
   if (args[3])
-    h = colors_render_hash_region(ctx, args[3], 36u, h, &ok);
+  {
+    const u8* p = colors_render_ptr(ctx, args[3], 36u);
+    if (!p)
+      return false;
+    COLORS_RENDER_ADD_SEG(p, 36u);
+  }
   if (args[5])
-    h = colors_render_hash_region(ctx, args[5], 56u, h, &ok); // Draw1Mat1ShpSwap
+  {
+    const u8* p = colors_render_ptr(ctx, args[5], 56u);
+    if (!p)
+      return false;
+    COLORS_RENDER_ADD_SEG(p, 56u); // Draw1Mat1ShpSwap
+  }
   if (args[6])
-    h = colors_render_hash_region(ctx, args[6], 0x98u, h, &ok); // IndMtxOpStd
+  {
+    const u8* p = colors_render_ptr(ctx, args[6], 0x98u);
+    if (!p)
+      return false;
+    COLORS_RENDER_ADD_SEG(p, 0x98u); // IndMtxOpStd
+  }
 
   const u32 gx = colors_render_guest_read32(ctx, ctx->gpr[2] - 888u);
   h = colors_render_hash_word(h, gx);
   if (gx)
-    h = colors_render_hash_region(ctx, gx, 1536u, h, &ok);
+  {
+    const u8* p = colors_render_ptr(ctx, gx, 1536u);
+    if (!p)
+      return false;
+    COLORS_RENDER_ADD_SEG(p, 1536u);
+  }
 
   // Mutable G3D/GX renderer state areas observed on the hot draw path.
   static const struct { u32 addr; u32 len; } regions[] = {
@@ -289,9 +362,14 @@ static bool colors_render_hash_inputs(CPUState* ctx, u64* out)
       {0x808F43A0u, 0x80u},
   };
   for (size_t i = 0; i < sizeof(regions) / sizeof(regions[0]); ++i)
-    h = colors_render_hash_region(ctx, regions[i].addr, regions[i].len, h, &ok);
-  if (!ok)
-    return false;
+  {
+    const u8* p = colors_render_ptr(ctx, regions[i].addr, regions[i].len);
+    if (!p)
+      return false;
+    COLORS_RENDER_ADD_SEG(p, regions[i].len);
+  }
+#undef COLORS_RENDER_ADD_SEG
+
   // Normal-matrix texture coordinate generation reads the per-view matrix
   // arrays (camera/character pose) whose contents change every frame; leave
   // those material/shape draws on the guest renderer.
@@ -304,6 +382,45 @@ static bool colors_render_hash_inputs(CPUState* ctx, u64* out)
         return false;
     }
   }
+
+  if (nseg != 0u && total_len >= COLORS_RENDER_HASH_PAR_MIN)
+  {
+    ColorsRenderHashJob job;
+    job.count = 0u;
+    job.seed = h;
+    for (u32 i = 0; i < nseg; ++i)
+    {
+      const u8* p = segs[i].p;
+      u32 rem = segs[i].len;
+      while (rem != 0u)
+      {
+        if (job.count >= COLORS_RENDER_HASH_CHUNKS)
+          break;
+        u32 take = rem > COLORS_RENDER_HASH_CHUNK
+                       ? COLORS_RENDER_HASH_CHUNK
+                       : rem;
+        job.chunks[job.count].p = p;
+        job.chunks[job.count].len = take;
+        ++job.count;
+        p += take;
+        rem -= take;
+      }
+    }
+    if (job.count >= 4u)
+    {
+      colors_hle_parallel_tasks(job.count, 4u, colors_render_hash_task, &job);
+      for (u32 i = 0; i < job.count; ++i)
+      {
+        h = colors_render_hash_word(h, job.chunks[i].len);
+        h = colors_render_hash_word64(h, job.hashes[i]);
+      }
+      *out = h;
+      return true;
+    }
+  }
+
+  for (u32 i = 0; i < nseg; ++i)
+    h = colors_render_hash_ptr(segs[i].p, segs[i].len, h);
   *out = h;
   return true;
 }

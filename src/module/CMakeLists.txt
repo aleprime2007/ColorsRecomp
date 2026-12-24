@@ -12,8 +12,9 @@ project(colors_module_wrapper C)
 # reading, audio_hle.c implements native game-audio decoding and mixing,
 # render_hle.c implements compiled high-level scene draw rendering,
 # shader_hle.c implements native vertex-transform/shader kernels,
-# render2d_hle.c implements native 2D GX primitive/sprite batching, and
-# movie_hle.c implements native SFD movie playback.
+# render2d_hle.c implements native 2D GX primitive/sprite batching,
+# movie_hle.c implements native SFD movie playback, and hle_parallel.c provides
+# the persistent worker pool used by large HLE hashing/vertex batches.
 # The template's own export is renamed so the override can provide the real
 # staticrecomp_get_module.
 #
@@ -43,6 +44,8 @@ set(COLORS_RENDER2D_HLE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/render2d_hle.c" CACH
     "High-level 2D rendering HLE source")
 set(COLORS_MOVIE_HLE_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/movie_hle.c" CACHE FILEPATH
     "High-level SFD movie playback HLE source")
+set(COLORS_HLE_PARALLEL_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/hle_parallel.c" CACHE FILEPATH
+    "Persistent worker pool for compute-heavy HLE stages")
 set(COLORS_MODULE_TARGET "" CACHE STRING
     "Name of the module target to extend")
 
@@ -102,13 +105,14 @@ endif()
 set_source_files_properties("${COLORS_BATCH_SOURCE}" "${COLORS_HLE_SOURCE}"
     "${COLORS_AUDIO_HLE_SOURCE}" "${COLORS_RENDER_HLE_SOURCE}"
     "${COLORS_SHADER_HLE_SOURCE}" "${COLORS_RENDER2D_HLE_SOURCE}"
-    "${COLORS_MOVIE_HLE_SOURCE}"
+    "${COLORS_MOVIE_HLE_SOURCE}" "${COLORS_HLE_PARALLEL_SOURCE}"
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 target_sources("${COLORS_MODULE_TARGET}" PRIVATE
     "${COLORS_BATCH_SOURCE}" "${COLORS_HLE_SOURCE}" "${COLORS_AUDIO_HLE_SOURCE}"
     "${COLORS_RENDER_HLE_SOURCE}" "${COLORS_SHADER_HLE_SOURCE}"
-    "${COLORS_RENDER2D_HLE_SOURCE}" "${COLORS_MOVIE_HLE_SOURCE}")
+    "${COLORS_RENDER2D_HLE_SOURCE}" "${COLORS_MOVIE_HLE_SOURCE}"
+    "${COLORS_HLE_PARALLEL_SOURCE}")
 if(NOT WIN32)
     find_package(Threads REQUIRED)
     target_link_libraries("${COLORS_MODULE_TARGET}" PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)

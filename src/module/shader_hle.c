@@ -12,7 +12,10 @@
 
 #include "shader_hle.h"
 
+#include "hle_parallel.h"
+
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 static inline u32 shader_load_be32(const u8* p)
@@ -96,6 +99,40 @@ static inline void shader_emit_record(u8* buf, u32* pos, const u8* m,
   }
 }
 
+typedef struct
+{
+  const u8* rec_first;
+  const u8* rec_second;
+  const u8* weights;
+  u8* out;
+  u32 nverts;
+  u32 stride;
+  bool extra;
+  f32 inv_count;
+} ShaderParallelJob;
+
+static void shader_process_vertex_range(void* user, u32 task, u32 worker)
+{
+  (void)worker;
+  ShaderParallelJob* j = (ShaderParallelJob*)user;
+  const u32 begin = task * 64u;
+  u32 end = begin + 64u;
+  if (end > j->nverts)
+    end = j->nverts;
+  for (u32 i = begin; i < end; ++i)
+  {
+    const u8* w = j->weights + i * 8u;
+    const f32 w0 = shader_load_f32(w + 0u);
+    const f32 w1 = shader_load_f32(w + 4u);
+    u8* dst = j->out + (size_t)i * j->stride;
+    u32 pos = 0u;
+    shader_emit_record(dst, &pos, j->rec_first, w1, w0, j->extra,
+                       j->inv_count, i);
+    shader_emit_record(dst, &pos, j->rec_second, w1, w0, j->extra,
+                       j->inv_count, i);
+  }
+}
+
 __attribute__((visibility("hidden"))) bool colors_hle_shader_8058d400(CPUState* cpu)
 {
   CPUState* ctx = cpu;
@@ -129,37 +166,40 @@ __attribute__((visibility("hidden"))) bool colors_hle_shader_8058d400(CPUState* 
   const f32 inv_count =
       (f32)(-(f32)fma((f64)denom, (f64)r_sq, -(f64)two_r));
 
+  const u32 stride = extra ? 40u : 24u;
+  const size_t out_len = (size_t)nverts * (size_t)stride;
+  u8 small[4096];
+  u8* out = small;
+  if (out_len > sizeof(small))
+  {
+    out = (u8*)malloc(out_len);
+    if (!out)
+      return false;
+  }
+
   // Same stream setup as the guest's helper call at 0x8036A600:
   // GX command 0x98 + 16-bit vertex count for the stream.
   const u16 stream_count = (u16)((count_arg << 1) + 2u);
   u8 setup[3] = {0x98u, (u8)(stream_count >> 8), (u8)stream_count};
   colors_hle_stage_gx_bytes(ctx, setup, 3u);
 
-  u8 buf[1024];
-  u32 pos = 0u;
-  for (u32 i = 0u; i < nverts; ++i)
+  if (nverts != 0u)
   {
-    if (pos + 40u > sizeof(buf))
-    {
-      colors_hle_stage_gx_bytes(ctx, buf, pos);
-      pos = 0u;
-    }
-    const u8* w = weights + i * 8u;
-    const f32 w0 = shader_load_f32(w + 0u);
-    const f32 w1 = shader_load_f32(w + 4u);
-    if (path_a)
-    {
-      shader_emit_record(buf, &pos, rec_a, w1, w0, extra, inv_count, i);
-      shader_emit_record(buf, &pos, rec_b, w1, w0, extra, inv_count, i);
-    }
-    else
-    {
-      shader_emit_record(buf, &pos, rec_b, w1, w0, extra, inv_count, i);
-      shader_emit_record(buf, &pos, rec_a, w1, w0, extra, inv_count, i);
-    }
+    ShaderParallelJob job;
+    job.rec_first = path_a ? rec_a : rec_b;
+    job.rec_second = path_a ? rec_b : rec_a;
+    job.weights = weights;
+    job.out = out;
+    job.nverts = nverts;
+    job.stride = stride;
+    job.extra = extra;
+    job.inv_count = inv_count;
+    const u32 tasks = (nverts + 63u) / 64u;
+    colors_hle_parallel_tasks(tasks, 8u, shader_process_vertex_range, &job);
+    colors_hle_stage_gx_bytes(ctx, out, (u32)out_len);
   }
-  if (pos != 0u)
-    colors_hle_stage_gx_bytes(ctx, buf, pos);
+  if (out != small)
+    free(out);
 
   s64 charge = 7 + 14 + 23 + 10 + 2 + 18;
   if (count >= 0)

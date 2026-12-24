@@ -131,43 +131,17 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_8011cea8(
   b.ctx = ctx;
   b.len = 0u;
   render2d_begin(&b, (u8)render2d_load_be32(primp), (u16)count);
-
-  for (u32 i = 0u; i < count; ++i)
+  // Every vertex format writes exactly its input record bytes in order, so
+  // stage the vertex array directly in one contiguous transfer.
+  if (count != 0u)
   {
-    const u8* v = data + (u64)i * stride;
-    render2d_copy(&b, v + 0u, 12u);      // position 3f
-    switch (fmt)
-    {
-    case 0:
-      break;
-    case 1:
-      render2d_copy(&b, v + 12u, 12u);   // vector 3f
-      break;
-    case 2:
-      render2d_copy(&b, v + 12u, 4u);    // color 4u8
-      break;
-    case 3:
-      render2d_copy(&b, v + 12u, 12u);   // vector 3f
-      render2d_copy(&b, v + 24u, 8u);    // texcoord 2f
-      break;
-    case 4:
-      render2d_copy(&b, v + 12u, 4u);    // color 4u8
-      render2d_copy(&b, v + 16u, 8u);    // texcoord 2f
-      break;
-    case 5:
-      render2d_copy(&b, v + 12u, 4u);    // color 4u8
-      render2d_copy(&b, v + 16u, 8u);    // texcoord 2f
-      render2d_copy(&b, v + 24u, 8u);    // texcoord 2f
-      break;
-    default:
-      render2d_copy(&b, v + 12u, 4u);    // color 4u8
-      render2d_copy(&b, v + 16u, 8u);    // texcoord 2f
-      render2d_copy(&b, v + 24u, 8u);    // texcoord 2f
-      render2d_copy(&b, v + 32u, 8u);    // texcoord 2f
-      break;
-    }
+    render2d_flush(&b);
+    colors_hle_stage_gx_bytes(ctx, data, (u32)bytes);
   }
-  render2d_flush(&b);
+  else
+  {
+    render2d_flush(&b);
+  }
 
   // 0x8011CEA8 own blocks (24 + 10 + 16), GXBegin HLE charge (10), and the
   // selected vertex writer's entry/loop/epilogue charge.
