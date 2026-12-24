@@ -456,6 +456,48 @@ def transform_chunk(src: str) -> str:
                 _rewrite_tail,
                 body,
             )
+            # Same-chunk calls are emitted as a direct goto label block by
+            # DolRecomp.  Route those through native HLE handlers too.
+            def _rewrite_local_call(m):
+                target = int(m.group(2), 16)
+                ret = m.group(3)
+                if target not in HLE_ADDRESSES:
+                    return m.group(0)
+                fn = HLE_FUNCTIONS.get(target)
+                if not fn:
+                    return m.group(0)
+                return (
+                    f"    // {m.group(1)}: bl      0x{m.group(2)}\n"
+                    "    {\n"
+                    f"            ctx->lr = 0x{ret}u;\n"
+                    "            ctx->downcount = _dc;\n"
+                    f"            const bool _hok = {fn}(ctx);\n"
+                    "            _dc = ctx->downcount;\n"
+                    "            if (_hok) {\n"
+                    "                ctx->pc = ctx->lr & ~3u;\n"
+                    "                if (ctx->exception == 0u && g_batch_slow == 0)\n"
+                    f"                    goto label_{ret.upper()};\n"
+                    "            } else {\n"
+                    f"                ctx->pc = 0x{m.group(2)}u;\n"
+                    "            }\n"
+                    "            { ctx->downcount = _dc; return; }\n"
+                    "    }"
+                )
+
+            body = re.sub(
+                r"(?m)^    // ([0-9A-F]{8}): bl      0x([0-9A-F]{8})\n"
+                r"    \{\n"
+                r"            ctx->lr = 0x([0-9A-F]{8})u;\n"
+                r"            if \(_dc <= -\(s64\)DOLRECOMP_C_LOOP_CYCLE_BUDGET\) \{\n"
+                r"                ctx->pc = 0x[0-9A-F]{8}u;\n"
+                r"                \{ ctx->downcount = _dc; return; \}\n"
+                r"            \}\n"
+                r"            goto label_[0-9A-F]{8};\n"
+                r"    \}",
+                _rewrite_local_call,
+                body,
+            )
+
 
         # Implicit fallthrough exits (all chunk function tails).
         out.append(header + body + "    ctx->downcount = _dc;\n}")

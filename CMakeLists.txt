@@ -342,6 +342,7 @@ if(NOT COLORS_RUNTIME_ONLY)
         -DCOLORS_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/cpk_hle.c
         -DCOLORS_AUDIO_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/audio_hle.c
         -DCOLORS_RENDER_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/render_hle.c
+        -DCOLORS_SHADER_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/shader_hle.c
         -DCOLORS_MOVIE_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/movie_hle.c
         -DCOLORS_MODULE_TARGET=${COLORS_MODULE_NAME})
     if(COLORS_MODULE_COMPILER)

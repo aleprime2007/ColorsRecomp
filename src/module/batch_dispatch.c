@@ -60,6 +60,7 @@
 #include "cpk_hle.h"
 #include "render_hle.h"
 #include "movie_hle.h"
+#include "shader_hle.h"
 #include "generated.h"
 
 #include <math.h>
@@ -3019,6 +3020,24 @@ static inline bool colors_sdk_gx_fast_stream_ok(CPUState* ctx, u32* gx_out)
   return true;
 }
 
+__attribute__((visibility("hidden"))) u8* colors_shader_guest_ptr(
+    CPUState* cpu, u32 addr, u32 len)
+{
+  return colors_guest_ptr(cpu, addr, len);
+}
+
+__attribute__((visibility("hidden"))) bool colors_shader_gx_stream_ok(
+    CPUState* cpu, u32* gx_out)
+{
+  return colors_sdk_gx_fast_stream_ok(cpu, gx_out);
+}
+
+__attribute__((visibility("hidden"))) void colors_shader_gx_stage_bytes(
+    CPUState* cpu, const u8* data, u32 len)
+{
+  colors_hle_gx_stage_bytes(cpu, data, len);
+}
+
 static inline void colors_hle_mtx_point_local(const u8* m, const u8* v, f32 out[3])
 {
   const f32 x = colors_load_f32_guest(v + 0u);
@@ -4165,6 +4184,7 @@ static const struct { u32 address; ColorsSdkHleHandler fn; } s_sdk_hle_registry[
   { 0x80347CA0u, colors_hle_manual_80347ca0 },
   { 0x8036A600u, colors_hle_manual_gx_setup_stream },
   { 0x80588EB0u, colors_hle_manual_transform4_gx },
+  { 0x8058D400u, colors_hle_shader_8058d400 },
   { 0x80163e74u, colors_hle_at_80163e74 },
   { 0x80178a28u, colors_hle_at_80178a28 },
   { 0x8033b0a0u, colors_hle_at_8033b0a0 },
