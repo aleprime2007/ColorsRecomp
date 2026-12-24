@@ -79,6 +79,10 @@ static void ah_trace(const char* fmt, ...)
 #define AH_MAX_VOICES 128
 #define AH_MAX_UTF_COLS 128
 #define AH_OUT_CHUNK 512
+#define AH_MAX_AISAC_POINTS 8
+#define AH_MAX_LEAF_AISACS 4
+#define AH_MAX_AISAC_CONTROLS 64
+#define AH_AISAC_NAME_MAX 64
 
 // ---------------------------------------------------------------------------
 // Guest memory helpers (match the CPK HLE layer's access semantics).
@@ -554,6 +558,16 @@ static bool ah_utf_get_blob(const AhUtf* t, u32 row, int col, const u8** out_dat
   return true;
 }
 
+static float ah_utf_get_f32(const AhUtf* t, u32 row, int col, float def)
+{
+  if (!t || col < 0)
+    return def;
+  const u32 bits = (u32)ah_utf_get_u64(t, row, col, 0);
+  float f = def;
+  memcpy(&f, &bits, sizeof(f));
+  return isfinite(f) ? f : def;
+}
+
 // ---------------------------------------------------------------------------
 // CSB / AAX asset caches.
 // ---------------------------------------------------------------------------
@@ -588,11 +602,13 @@ typedef struct
   AhUtf synth;
   AhUtf se;
   AhUtf vlg;
+  AhUtf isaac;
   bool has_root;
   bool has_cue;
   bool has_synth;
   bool has_se;
   bool has_vlg;
+  bool has_isaac;
   u32 refs;
   u64 lru;
 } AhCachedCsb;
@@ -646,6 +662,8 @@ static bool ah_parse_csb_tables(AhCachedCsb* c)
       c->has_se = true;
     else if (strcmp(name, "VOICE_LIMIT_GROUP") == 0 && ah_utf_init(&c->vlg, blob, blen))
       c->has_vlg = true;
+    else if (strcmp(name, "ISAAC") == 0 && ah_utf_init(&c->isaac, blob, blen))
+      c->has_isaac = true;
   }
   return c->has_cue && c->has_synth;
 }
@@ -799,6 +817,144 @@ static AhCachedAax* ah_get_aax(const char* path)
 }
 
 // ---------------------------------------------------------------------------
+// AISAC controls and curves.
+// ---------------------------------------------------------------------------
+
+typedef struct
+{
+  u8 control_slot;
+  u8 npoints;
+  s16 in[AH_MAX_AISAC_POINTS];
+  s16 out[AH_MAX_AISAC_POINTS];
+  float imin;
+  float imax;
+  float omin;
+  float omax;
+} AhAisacCurve;
+
+typedef struct
+{
+  char name[AH_AISAC_NAME_MAX];
+  float value;
+} AhAisacControl;
+
+static AhAisacControl g_aisac_controls[AH_MAX_AISAC_CONTROLS];
+static u32 g_aisac_control_count;
+
+static int ah_aisac_control_slot(const char* name)
+{
+  if (!name || !*name)
+    return -1;
+  for (u32 i = 0; i < g_aisac_control_count; ++i)
+  {
+    if (strcmp(g_aisac_controls[i].name, name) == 0)
+      return (int)i;
+  }
+  if (g_aisac_control_count >= AH_MAX_AISAC_CONTROLS)
+    return -1;
+  AhAisacControl* c = &g_aisac_controls[g_aisac_control_count];
+  snprintf(c->name, sizeof(c->name), "%s", name);
+  c->value = 0.0f;
+  return (int)g_aisac_control_count++;
+}
+
+static void ah_aisac_control_set(const char* name, float value)
+{
+  const int slot = ah_aisac_control_slot(name);
+  if (slot >= 0)
+    g_aisac_controls[slot].value = value;
+}
+
+static float ah_aisac_control_get(u8 slot)
+{
+  return slot < g_aisac_control_count ? g_aisac_controls[slot].value : 0.0f;
+}
+
+static bool ah_csb_read_aisac_curve(AhCachedCsb* csb, const char* control_name,
+                                    const char* path, AhAisacCurve* out)
+{
+  if (!csb || !csb->has_isaac || !control_name || !path || !out)
+    return false;
+  const AhUtf* t = &csb->isaac;
+  const int cn = ah_utf_col(t, "name");
+  const int cp = ah_utf_col(t, "ptname");
+  const int cg = ah_utf_col(t, "grph");
+  if (cn < 0 || cp < 0 || cg < 0)
+    return false;
+  char name_buf[AH_AISAC_NAME_MAX];
+  char path_buf[256];
+  const int slot = ah_aisac_control_slot(control_name);
+  if (slot < 0)
+    return false;
+  for (u32 r = 0; r < t->nrows; ++r)
+  {
+    if (!ah_utf_get_string(t, r, cn, name_buf, sizeof(name_buf)) ||
+        strcmp(name_buf, control_name) != 0)
+      continue;
+    if (!ah_utf_get_string(t, r, cp, path_buf, sizeof(path_buf)) ||
+        strcmp(path_buf, path) != 0)
+      continue;
+    const u8* gblob = NULL;
+    u32 glen = 0;
+    if (!ah_utf_get_blob(t, r, cg, &gblob, &glen))
+      continue;
+    AhUtf graph;
+    if (!ah_utf_init(&graph, gblob, glen) || graph.nrows == 0)
+      continue;
+    const int ctype = ah_utf_col(&graph, "type");
+    // Graph type 0 is volume; other targets (filter/pitch/etc.) are not gains.
+    if (ctype >= 0 && ah_utf_get_i32(&graph, 0, ctype, 0) != 0)
+      return false;
+    const u8* pblob = NULL;
+    u32 plen = 0;
+    const int cpts = ah_utf_col(&graph, "points");
+    if (cpts < 0 || !ah_utf_get_blob(&graph, 0, cpts, &pblob, &plen))
+      return false;
+    AhUtf pts;
+    if (!ah_utf_init(&pts, pblob, plen) || pts.nrows == 0)
+      return false;
+    const int cin = ah_utf_col(&pts, "in");
+    const int cout = ah_utf_col(&pts, "out");
+    if (cin < 0 || cout < 0)
+      return false;
+    u32 np = pts.nrows;
+    if (np > AH_MAX_AISAC_POINTS)
+      np = AH_MAX_AISAC_POINTS;
+    memset(out, 0, sizeof(*out));
+    out->control_slot = (u8)slot;
+    out->npoints = (u8)np;
+    out->imin = ah_utf_get_f32(&graph, 0, ah_utf_col(&graph, "imin"), 0.0f);
+    out->imax = ah_utf_get_f32(&graph, 0, ah_utf_col(&graph, "imax"), 1.0f);
+    out->omin = ah_utf_get_f32(&graph, 0, ah_utf_col(&graph, "omin"), 0.0f);
+    out->omax = ah_utf_get_f32(&graph, 0, ah_utf_col(&graph, "omax"), 1.0f);
+    for (u32 i = 0; i < np; ++i)
+    {
+      out->in[i] = (s16)ah_utf_get_i32(&pts, i, cin, 0);
+      out->out[i] = (s16)ah_utf_get_i32(&pts, i, cout, 0);
+    }
+    for (u32 i = 1; i < np; ++i)
+    {
+      const s16 kin = out->in[i];
+      const s16 kout = out->out[i];
+      u32 j = i;
+      while (j > 0 && out->in[j - 1] > kin)
+      {
+        out->in[j] = out->in[j - 1];
+        out->out[j] = out->out[j - 1];
+        --j;
+      }
+      out->in[j] = kin;
+      out->out[j] = kout;
+    }
+    ah_trace("[ah] aisac curve '%s' slot=%u pts=%u in=%g..%g out=%g..%g\n",
+             control_name, out->control_slot, out->npoints, (double)out->imin,
+             (double)out->imax, (double)out->omin, (double)out->omax);
+    return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
 // Cue resolution into a playable leaf plan.
 // ---------------------------------------------------------------------------
 
@@ -829,6 +985,9 @@ typedef struct
   u64 voice_group;
   u32 voice_group_limit;
   u8 voice_priority;
+  // AISAC control curves inherited from this synth and its ancestors.
+  AhAisacCurve aisac[AH_MAX_LEAF_AISACS];
+  u8 naisac;
 } AhLeafDef;
 
 typedef struct
@@ -1005,7 +1164,8 @@ static u32 ah_voice_group_limit(const AhCachedCsb* csb, const char* group)
 }
 
 static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gain, u32 delay_ms,
-                             int depth, AhCuePlan* plan)
+                             int depth, AhCuePlan* plan, const AhAisacCurve* inherited,
+                             u8 ninherited)
 {
   if (!csb || !synth_name || depth > 8 || plan->nleaves >= AH_MAX_PLAN_LEAVES)
     return false;
@@ -1019,6 +1179,7 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
   const int cvol = ah_utf_col(t, "volume");
   const int cdly = ah_utf_col(t, "dlytim");
   const int cprob = ah_utf_col(t, "probability");
+  const int cisset = ah_utf_col(t, "issetname");
   const s32 syntype = ah_utf_get_i32(t, row, ctype, 0);
   const s32 cmplx = ah_utf_get_i32(t, row, ccmplx, 0);
   const s32 vol = ah_utf_get_i32(t, row, cvol, 1000);
@@ -1030,12 +1191,49 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
   const float local_gain = gain * ((float)(vol > 0 ? vol : 0) / 1000.0f);
   const u32 total_delay_ms = delay_ms + (u32)(dly > 0 ? dly : 0);
 
+  AhAisacCurve active[AH_MAX_LEAF_AISACS];
+  u8 nactive = 0;
+  for (u8 i = 0; i < ninherited && nactive < AH_MAX_LEAF_AISACS; ++i)
+    active[nactive++] = inherited[i];
+  if (cisset >= 0)
+  {
+    char isset[2048];
+    if (ah_utf_get_string(t, row, cisset, isset, sizeof(isset)) && isset[0] &&
+        strcmp(isset, "<NULL>") != 0)
+    {
+      char* line = isset;
+      while (*line)
+      {
+        char* nl = strpbrk(line, "\r\n");
+        if (nl)
+          *nl = 0;
+        while (*line == ' ' || *line == '\t')
+          ++line;
+        char* sep = strstr(line, "::");
+        if (sep && nactive < AH_MAX_LEAF_AISACS)
+        {
+          *sep = 0;
+          const char* cname = line;
+          const char* path = sep + 2;
+          AhAisacCurve curve;
+          if (*cname && *path && ah_csb_read_aisac_curve(csb, cname, path, &curve))
+            active[nactive++] = curve;
+        }
+        if (!nl)
+          break;
+        line = nl + 1;
+      }
+    }
+  }
+
   if (syntype == 0)
   {
     AhLeafDef leaf;
     memset(&leaf, 0, sizeof(leaf));
     leaf.gain = local_gain;
     leaf.delay_frames = total_delay_ms * (AH_OUT_RATE / 1000);
+    for (u8 i = 0; i < nactive && i < AH_MAX_LEAF_AISACS; ++i)
+      leaf.aisac[leaf.naisac++] = active[i];
     const int cgroup = ah_utf_col(t, "vl_gname");
     const int cprio = ah_utf_col(t, "vl_prio");
     if (cgroup >= 0)
@@ -1128,7 +1326,8 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
       bool any = false;
       for (int i = 0; i < nchild; ++i)
       {
-        if (ah_resolve_synth(csb, children[i], local_gain, total_delay_ms, depth + 1, plan))
+        if (ah_resolve_synth(csb, children[i], local_gain, total_delay_ms, depth + 1, plan,
+                             active, nactive))
           any = true;
       }
       return any;
@@ -1142,7 +1341,8 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
     for (int k = 0; k < nchild; ++k)
     {
       const int idx = (start + k) % nchild;
-      if (ah_resolve_synth(csb, children[idx], local_gain, total_delay_ms, depth + 1, plan))
+      if (ah_resolve_synth(csb, children[idx], local_gain, total_delay_ms, depth + 1, plan,
+                           active, nactive))
         return true;
     }
     return false;
@@ -1166,7 +1366,7 @@ static bool ah_build_plan_for_csb(AhCachedCsb* csb, u32 cue_id, AhCuePlan* plan)
     ah_utf_get_string(ct, crow, cname, plan->cue_name, sizeof(plan->cue_name));
   const u32 flags = cflags >= 0 ? (u32)ah_utf_get_i32(ct, crow, cflags, 0) : 0u;
   plan->cue_id = cue_id;
-  ah_resolve_synth(csb, synth_name, 1.0f, 0, 0, plan);
+  ah_resolve_synth(csb, synth_name, 1.0f, 0, 0, plan, NULL, 0);
   // Cue flag bit 0 is the loop switch.  Some non-looping cues still carry
   // loop points on their child waveforms (e.g. one-shot gate/catapult/engine
   // effects); those must play through once and end instead of looping until
@@ -1178,6 +1378,11 @@ static bool ah_build_plan_for_csb(AhCachedCsb* csb, u32 cue_id, AhCuePlan* plan)
   }
   ah_trace("[ah] cue %u '%s' from %s -> %u leaves\n", cue_id, plan->cue_name,
            csb->path, plan->nleaves);
+  for (u32 i = 0; i < plan->nleaves; ++i)
+  {
+    if (plan->leaves[i].naisac > 0)
+      ah_trace("[ah] leaf %u aisac=%u\n", i, plan->leaves[i].naisac);
+  }
   return plan->nleaves > 0;
 }
 
@@ -1681,12 +1886,78 @@ static bool ah_voice_init(AhVoice* v, u32 player_idx, const AhLeafDef* leaf)
   return true;
 }
 
+static float ah_aisac_eval(const AhAisacCurve* c, float value)
+{
+  if (!c || c->npoints == 0)
+    return 1.0f;
+  const float denom = c->imax - c->imin;
+  float norm;
+  if (fabsf(denom) > 1e-9f)
+    norm = (value - c->imin) / denom;
+  else
+    norm = value >= c->imin ? 1.0f : 0.0f;
+  if (norm < 0.0f)
+    norm = 0.0f;
+  else if (norm > 1.0f)
+    norm = 1.0f;
+  const float x = norm * 10000.0f;
+  const u32 n = c->npoints;
+  float out;
+  if (x <= (float)c->in[0])
+  {
+    out = (float)c->out[0];
+  }
+  else if (x >= (float)c->in[n - 1])
+  {
+    out = (float)c->out[n - 1];
+  }
+  else
+  {
+    out = (float)c->out[n - 1];
+    for (u32 i = 1; i < n; ++i)
+    {
+      if (x <= (float)c->in[i])
+      {
+        const float span = (float)c->in[i] - (float)c->in[i - 1];
+        if (span > 0.0f)
+        {
+          const float t = (x - (float)c->in[i - 1]) / span;
+          out = (float)c->out[i - 1] + ((float)c->out[i] - (float)c->out[i - 1]) * t;
+        }
+        else
+        {
+          out = (float)c->out[i];
+        }
+        break;
+      }
+    }
+  }
+  float gain = c->omin + (out / 10000.0f) * (c->omax - c->omin);
+  if (!isfinite(gain) || gain < 0.0f)
+    gain = 0.0f;
+  else if (gain > 4.0f)
+    gain = 4.0f;
+  return gain;
+}
+
+static float ah_leaf_aisac_gain(const AhLeafDef* leaf)
+{
+  float g = 1.0f;
+  for (u8 i = 0; i < leaf->naisac && i < AH_MAX_LEAF_AISACS; ++i)
+  {
+    const AhAisacCurve* c = &leaf->aisac[i];
+    g *= ah_aisac_eval(c, ah_aisac_control_get(c->control_slot));
+  }
+  return g;
+}
+
 // Mix one active voice into a block of 48 kHz output frames.  Voice state stays
 // in registers across the whole block and accumulation keeps the same per-frame
 // voice order as the old frame-at-a-time mixer.
 static void ah_voice_mix_block(AhVoice* v, float master_gain, float* mix_l,
                                float* mix_r, u32 frames)
 {
+  const float voice_gain = v->leaf.gain * master_gain * ah_leaf_aisac_gain(&v->leaf);
   for (u32 f = 0; f < frames; ++f)
   {
     if (!v->active)
@@ -1749,10 +2020,8 @@ static void ah_voice_mix_block(AhVoice* v, float master_gain, float* mix_l,
     const double t = v->phase;
     const double dl = (double)v->curr_l - (double)v->prev_l;
     const double dr = (double)v->curr_r - (double)v->prev_r;
-    const float out_l = (float)(((double)v->prev_l + dl * t) / 32768.0) *
-                        v->leaf.gain * master_gain;
-    const float out_r = (float)(((double)v->prev_r + dr * t) / 32768.0) *
-                        v->leaf.gain * master_gain;
+    const float out_l = (float)(((double)v->prev_l + dl * t) / 32768.0) * voice_gain;
+    const float out_r = (float)(((double)v->prev_r + dr * t) / 32768.0) * voice_gain;
     mix_l[f] += out_l;
     mix_r[f] += out_r;
     v->phase += v->step;
@@ -2303,6 +2572,7 @@ enum
   AH_M_SET_VOLUME,
   AH_M_SET_OTHER,
   AH_M_SET_FLAGS,
+  AH_M_SET_AISAC,
 };
 
 typedef struct
@@ -2339,6 +2609,8 @@ static const AhMethodAddr g_method_addrs[] = {
     {0x805FEBF4u, AH_M_SET_VOLUME, false},
     {0x805FF104u, AH_M_SET_OTHER, false},
     {0x805EDAA8u, AH_M_SET_FLAGS, false},
+    // Global AISAC control update: r4 = control name, fpr1 = value.
+    {0x805FF150u, AH_M_SET_AISAC, false},
 };
 
 static const AhMethodAddr* ah_find_method(u32 addr)
@@ -2367,10 +2639,14 @@ bool colors_audio_hle_handle(CPUState* cpu, u32 address)
     return false;
 
   AH_LOCK();
-  u32 primary = cpu->gpr[3];
-  if (m->thunk && primary >= 0x7FCu)
-    primary -= 0x7FCu;
-  AhPlayer* p = ah_find_player(primary, true);
+  AhPlayer* p = NULL;
+  if (m->method != AH_M_SET_AISAC)
+  {
+    u32 primary = cpu->gpr[3];
+    if (m->thunk && primary >= 0x7FCu)
+      primary -= 0x7FCu;
+    p = ah_find_player(primary, true);
+  }
   u32 ret = 0;
   switch (m->method)
   {
@@ -2516,6 +2792,22 @@ bool colors_audio_hle_handle(CPUState* cpu, u32 address)
     ah_set_guest_error(cpu, err_ptr, 0);
     if (p)
       p->flags = flags;
+    break;
+  }
+  case AH_M_SET_AISAC:
+  {
+    const u32 name_ptr = cpu->gpr[4];
+    const u32 err_ptr = cpu->gpr[5];
+    ah_set_guest_error(cpu, err_ptr, 0);
+    char name[AH_AISAC_NAME_MAX];
+    if (ah_guest_read_string(cpu, name_ptr, name, sizeof(name)) && name[0])
+    {
+      float v = (float)cpu->fpr[1];
+      if (!isfinite(v))
+        v = 0.0f;
+      ah_aisac_control_set(name, v);
+      ah_trace("[ah] aisac '%s' = %g\n", name, (double)v);
+    }
     break;
   }
   default:
