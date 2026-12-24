@@ -1003,6 +1003,7 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
         return false;
       leaf.kind = AH_LEAF_ADX;
       leaf.aax = aax;
+      leaf.loop = 1; // segment lpflg decides; cue flags may clear this
       aax->refs++;
       plan->leaves[plan->nleaves++] = leaf;
       return true;
@@ -1093,13 +1094,24 @@ static bool ah_build_plan_for_csb(AhCachedCsb* csb, u32 cue_id, AhCuePlan* plan)
   const AhUtf* ct = &csb->cue;
   const int csynth = ah_utf_col(ct, "synth");
   const int cname = ah_utf_col(ct, "name");
+  const int cflags = ah_utf_col(ct, "flags");
   char synth_name[256];
   if (csynth < 0 || !ah_utf_get_string(ct, crow, csynth, synth_name, sizeof(synth_name)))
     return false;
   if (cname >= 0)
     ah_utf_get_string(ct, crow, cname, plan->cue_name, sizeof(plan->cue_name));
+  const u32 flags = cflags >= 0 ? (u32)ah_utf_get_i32(ct, crow, cflags, 0) : 0u;
   plan->cue_id = cue_id;
   ah_resolve_synth(csb, synth_name, 1.0f, 0, 0, plan);
+  // Cue flag bit 0 is the loop switch.  Some non-looping cues still carry
+  // loop points on their child waveforms (e.g. one-shot gate/catapult/engine
+  // effects); those must play through once and end instead of looping until
+  // an explicit Stop that the game never issues.
+  if ((flags & 1u) == 0u)
+  {
+    for (u32 i = 0; i < plan->nleaves; ++i)
+      plan->leaves[i].loop = 0;
+  }
   ah_trace("[ah] cue %u '%s' from %s -> %u leaves\n", cue_id, plan->cue_name,
            csb->path, plan->nleaves);
   return plan->nleaves > 0;
@@ -1367,7 +1379,7 @@ static bool ah_adx_load_segment(AhVoice* v, u32 seg_index)
   v->adx_frame_idx = 0;
   v->adx_frame_pos = 32;
   v->adx_sample_pos = 0;
-  v->adx_loop = seg->loop;
+  v->adx_loop = (u8)(v->leaf.loop ? seg->loop : 0);
   for (int i = 0; i < 2; ++i)
   {
     v->adx_s1[i] = 0;
