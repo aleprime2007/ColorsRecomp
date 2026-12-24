@@ -587,10 +587,12 @@ typedef struct
   AhUtf cue;
   AhUtf synth;
   AhUtf se;
+  AhUtf vlg;
   bool has_root;
   bool has_cue;
   bool has_synth;
   bool has_se;
+  bool has_vlg;
   u32 refs;
   u64 lru;
 } AhCachedCsb;
@@ -642,6 +644,8 @@ static bool ah_parse_csb_tables(AhCachedCsb* c)
       c->has_synth = true;
     else if (strcmp(name, "SOUND_ELEMENT") == 0 && ah_utf_init(&c->se, blob, blen))
       c->has_se = true;
+    else if (strcmp(name, "VOICE_LIMIT_GROUP") == 0 && ah_utf_init(&c->vlg, blob, blen))
+      c->has_vlg = true;
   }
   return c->has_cue && c->has_synth;
 }
@@ -821,6 +825,10 @@ typedef struct
   u32 sfreq;
   int nch;
   int loop;
+  // CSB voice-limit group (0 = ungrouped).
+  u64 voice_group;
+  u32 voice_group_limit;
+  u8 voice_priority;
 } AhLeafDef;
 
 typedef struct
@@ -962,6 +970,40 @@ static void ah_leaf_add_gain(AhLeafDef* l, float gain)
     l->gain *= gain;
 }
 
+static u32 ah_hash_string(const char* s)
+{
+  u32 h = 2166136261u;
+  for (; s && *s; ++s)
+  {
+    h ^= (u8)*s;
+    h *= 16777619u;
+  }
+  return h ? h : 1u;
+}
+
+static u32 ah_voice_group_limit(const AhCachedCsb* csb, const char* group)
+{
+  if (!csb || !csb->has_vlg || !group || !*group)
+    return 0;
+  const AhUtf* t = &csb->vlg;
+  const int cn = ah_utf_col(t, "vlgname");
+  const int cl = ah_utf_col(t, "vlgnvoice");
+  if (cn < 0 || cl < 0)
+    return 0;
+  for (u32 r = 0; r < t->nrows; ++r)
+  {
+    char name[64];
+    if (!ah_utf_get_string(t, r, cn, name, sizeof(name)))
+      continue;
+    if (strcmp(name, group) == 0)
+    {
+      const s32 n = ah_utf_get_i32(t, r, cl, 0);
+      return n > 0 ? (u32)n : 0u;
+    }
+  }
+  return 0;
+}
+
 static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gain, u32 delay_ms,
                              int depth, AhCuePlan* plan)
 {
@@ -994,6 +1036,28 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
     memset(&leaf, 0, sizeof(leaf));
     leaf.gain = local_gain;
     leaf.delay_frames = total_delay_ms * (AH_OUT_RATE / 1000);
+    const int cgroup = ah_utf_col(t, "vl_gname");
+    const int cprio = ah_utf_col(t, "vl_prio");
+    if (cgroup >= 0)
+    {
+      char group[64];
+      if (ah_utf_get_string(t, row, cgroup, group, sizeof(group)) && group[0] &&
+          strcmp(group, "<NULL>") != 0)
+      {
+        const u32 limit = ah_voice_group_limit(csb, group);
+        if (limit > 0)
+        {
+          leaf.voice_group = ((u64)ah_hash_string(csb->path) << 32) |
+                             (u64)ah_hash_string(group);
+          leaf.voice_group_limit = limit;
+          if (cprio >= 0)
+          {
+            const s32 prio = ah_utf_get_i32(t, row, cprio, 0);
+            leaf.voice_priority = (u8)(prio < 0 ? 0 : (prio > 255 ? 255 : prio));
+          }
+        }
+      }
+    }
     if (ah_ends_with_ci(lnk, ".aax"))
     {
       char path[AH_PATH_MAX];
@@ -1282,6 +1346,7 @@ typedef struct
 {
   bool active;
   u32 player_idx;
+  u64 start_order;
   AhLeafDef leaf;
 
   // Common resampling state.
@@ -1717,6 +1782,7 @@ typedef struct
 static AhPlayer g_players[AH_MAX_PLAYERS];
 static AhVoice g_voices[AH_MAX_VOICES];
 static AhCuePlan g_temp_plan;
+static u64 g_voice_start_order;
 
 static AhPlayer* ah_find_player(u32 primary, bool create)
 {
@@ -1765,6 +1831,52 @@ static void ah_player_release(AhPlayer* p)
   p->paused = false;
 }
 
+// CRI voice-limit groups cap how many voices of a named group may sound at
+// once.  When a group is full the oldest/lowest-priority voice is stolen; a
+// lower-priority newcomer that cannot displace an active voice is skipped.
+static bool ah_voice_limit_allow(const AhLeafDef* leaf)
+{
+  if (!leaf || leaf->voice_group == 0u || leaf->voice_group_limit == 0u)
+    return true;
+  for (;;)
+  {
+    u32 count = 0;
+    s32 victim = -1;
+    u8 victim_prio = 255;
+    u64 victim_order = UINT64_MAX;
+    for (u32 i = 0; i < AH_MAX_VOICES; ++i)
+    {
+      AhVoice* v = &g_voices[i];
+      if (!v->active || v->leaf.voice_group != leaf->voice_group)
+        continue;
+      ++count;
+      if (victim < 0 || v->leaf.voice_priority < victim_prio ||
+          (v->leaf.voice_priority == victim_prio && v->start_order < victim_order))
+      {
+        victim = (s32)i;
+        victim_prio = v->leaf.voice_priority;
+        victim_order = v->start_order;
+      }
+    }
+    if (count < leaf->voice_group_limit)
+      return true;
+    if (victim < 0)
+      return true;
+    if (victim_prio > leaf->voice_priority)
+      return false;
+    AhVoice* v = &g_voices[victim];
+    v->active = false;
+    if (v->player_idx < AH_MAX_PLAYERS)
+    {
+      AhPlayer* owner = &g_players[v->player_idx];
+      if (owner->voice_count > 0u)
+        --owner->voice_count;
+      if (owner->voice_count == 0u && owner->status == 2)
+        owner->status = 0;
+    }
+  }
+}
+
 static bool ah_player_start_cue(AhPlayer* p)
 {
   if (!p)
@@ -1773,8 +1885,7 @@ static bool ah_player_start_cue(AhPlayer* p)
   if (!p->plan.valid || p->plan.nleaves == 0)
     return false;
   u32 player_idx = (u32)(p - g_players);
-  u32 made = 0;
-  for (u32 l = 0; l < p->plan.nleaves && made < 16; ++l)
+  for (u32 l = 0; l < p->plan.nleaves && p->voice_count < 16u; ++l)
   {
     AhVoice* slot = NULL;
     for (u32 i = 0; i < AH_MAX_VOICES; ++i)
@@ -1790,15 +1901,17 @@ static bool ah_player_start_cue(AhPlayer* p)
     AhVoice tmp;
     if (!ah_voice_init(&tmp, player_idx, &p->plan.leaves[l]))
       continue;
+    if (!ah_voice_limit_allow(&p->plan.leaves[l]))
+      continue;
+    tmp.start_order = ++g_voice_start_order;
     *slot = tmp;
-    ++made;
+    ++p->voice_count;
   }
-  if (made == 0)
+  if (p->voice_count == 0u)
   {
     p->status = 0;
     return false;
   }
-  p->voice_count = made;
   p->status = 2; // playing immediately (sources are fully available locally)
   p->paused = false;
   return true;
