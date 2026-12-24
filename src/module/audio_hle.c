@@ -83,6 +83,8 @@ static void ah_trace(const char* fmt, ...)
 #define AH_MAX_LEAF_AISACS 4
 #define AH_MAX_AISAC_CONTROLS 64
 #define AH_AISAC_NAME_MAX 64
+#define AH_CUE_SN_BOOST 200007u
+#define AH_CUE_SN_BOOST_LOOP 200008u
 
 // ---------------------------------------------------------------------------
 // Guest memory helpers (match the CPK HLE layer's access semantics).
@@ -969,6 +971,7 @@ typedef struct
   AhLeafKind kind;
   float gain;
   u32 delay_frames;
+  u16 release_ms;
   // External AAX/ADX leaf.
   AhCachedAax* aax;
   // Embedded Wii DSP ADPCM leaf (points into csb->raw).
@@ -1180,6 +1183,7 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
   const int cdly = ah_utf_col(t, "dlytim");
   const int cprob = ah_utf_col(t, "probability");
   const int cisset = ah_utf_col(t, "issetname");
+  const int crel = ah_utf_col(t, "eg_rel");
   const s32 syntype = ah_utf_get_i32(t, row, ctype, 0);
   const s32 cmplx = ah_utf_get_i32(t, row, ccmplx, 0);
   const s32 vol = ah_utf_get_i32(t, row, cvol, 1000);
@@ -1232,6 +1236,11 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
     memset(&leaf, 0, sizeof(leaf));
     leaf.gain = local_gain;
     leaf.delay_frames = total_delay_ms * (AH_OUT_RATE / 1000);
+    if (crel >= 0)
+    {
+      const s32 rel = ah_utf_get_i32(t, row, crel, 0);
+      leaf.release_ms = (u16)(rel < 0 ? 0 : (rel > 2000 ? 2000 : rel));
+    }
     for (u8 i = 0; i < nactive && i < AH_MAX_LEAF_AISACS; ++i)
       leaf.aisac[leaf.naisac++] = active[i];
     const int cgroup = ah_utf_col(t, "vl_gname");
@@ -1562,6 +1571,8 @@ typedef struct
   s16 prev_l, prev_r;
   s16 curr_l, curr_r;
   u32 delay_frames;
+  u32 fade_left;
+  u32 fade_total;
 
   // ADX state (external AAX stream).
   u32 aax_seg;
@@ -2020,10 +2031,25 @@ static void ah_voice_mix_block(AhVoice* v, float master_gain, float* mix_l,
     const double t = v->phase;
     const double dl = (double)v->curr_l - (double)v->prev_l;
     const double dr = (double)v->curr_r - (double)v->prev_r;
-    const float out_l = (float)(((double)v->prev_l + dl * t) / 32768.0) * voice_gain;
-    const float out_r = (float)(((double)v->prev_r + dr * t) / 32768.0) * voice_gain;
+    float fade = 1.0f;
+    bool fade_done = false;
+    if (v->fade_left > 0 && v->fade_total > 0)
+    {
+      fade = (float)v->fade_left / (float)v->fade_total;
+      if (--v->fade_left == 0)
+        fade_done = true;
+    }
+    const float out_l =
+        (float)(((double)v->prev_l + dl * t) / 32768.0) * voice_gain * fade;
+    const float out_r =
+        (float)(((double)v->prev_r + dr * t) / 32768.0) * voice_gain * fade;
     mix_l[f] += out_l;
     mix_r[f] += out_r;
+    if (fade_done)
+    {
+      v->active = false;
+      return;
+    }
     v->phase += v->step;
     if (v->phase >= 2.0)
       v->phase = 1.999999; // guard against pathological sample-rate metadata
@@ -2077,17 +2103,67 @@ static AhPlayer* ah_find_player(u32 primary, bool create)
   return NULL;
 }
 
-static void ah_player_stop_voices(AhPlayer* p)
+static void ah_player_stop_voices_ex(AhPlayer* p, bool use_release)
 {
   if (!p)
     return;
   for (u32 i = 0; i < AH_MAX_VOICES; ++i)
   {
-    if (g_voices[i].active && g_voices[i].player_idx < AH_MAX_PLAYERS &&
-        &g_players[g_voices[i].player_idx] == p)
-      g_voices[i].active = false;
+    AhVoice* v = &g_voices[i];
+    if (!v->active || v->player_idx >= AH_MAX_PLAYERS ||
+        &g_players[v->player_idx] != p)
+      continue;
+    if (use_release && v->leaf.release_ms > 0 && v->fade_left == 0)
+    {
+      u32 frames = (u32)v->leaf.release_ms * (AH_OUT_RATE / 1000u);
+      if (frames == 0u)
+        frames = 1u;
+      v->fade_left = frames;
+      v->fade_total = frames;
+    }
+    else
+    {
+      v->active = false;
+    }
   }
   p->voice_count = 0;
+}
+
+static void ah_player_stop_voices(AhPlayer* p)
+{
+  ah_player_stop_voices_ex(p, false);
+}
+
+// The boost ignition cue (sn_boost) and its sustain loop (sn_boost_loop) are
+// started on separate players, but the game only explicitly stops the sustain
+// player when boost ends.  Retire the associated ignition cue as well (using
+// the leaf's release envelope), without touching an ignition started after the
+// loop being stopped.
+static void ah_player_stop_older_cue(u32 cue_id, u64 before_order, const AhPlayer* except)
+{
+  for (u32 i = 0; i < AH_MAX_PLAYERS; ++i)
+  {
+    AhPlayer* q = &g_players[i];
+    if (!q->used || q == except || q->plan.cue_id != cue_id)
+      continue;
+    bool stop = false;
+    for (u32 v = 0; v < AH_MAX_VOICES; ++v)
+    {
+      if (g_voices[v].active && g_voices[v].player_idx < AH_MAX_PLAYERS &&
+          &g_players[g_voices[v].player_idx] == q &&
+          g_voices[v].start_order < before_order)
+      {
+        stop = true;
+        break;
+      }
+    }
+    if (stop)
+    {
+      ah_player_stop_voices_ex(q, true);
+      q->status = 0;
+      q->paused = false;
+    }
+  }
 }
 
 static void ah_player_release(AhPlayer* p)
@@ -2208,22 +2284,20 @@ static void ah_mix_samples(s16* out, u32 frames)
   u32 active_count = 0;
   if (frames != 0)
   {
-    for (u32 pidx = 0; pidx < AH_MAX_PLAYERS; ++pidx)
+    for (u32 v = 0; v < AH_MAX_VOICES; ++v)
     {
-      AhPlayer* p = &g_players[pidx];
-      if (!p->used || p->voice_count == 0 || p->paused || p->status != 2)
+      AhVoice* vo = &g_voices[v];
+      if (!vo->active || vo->player_idx >= AH_MAX_PLAYERS)
         continue;
-      const float pvol = p->volume > 0.0f ? p->volume : 0.0f;
-      const float pm = master * pvol;
-      for (u32 v = 0; v < AH_MAX_VOICES; ++v)
-      {
-        AhVoice* vo = &g_voices[v];
-        if (vo->active && vo->player_idx == pidx && active_count < AH_MAX_VOICES)
-        {
-          active[active_count] = vo;
-          active_gain[active_count++] = pm;
-        }
-      }
+      AhPlayer* owner = &g_players[vo->player_idx];
+      if (!owner->used || owner->paused)
+        continue;
+      // Releasing voices continue to mix even after their player reports stopped.
+      if (owner->status != 2 && vo->fade_left == 0)
+        continue;
+      const float pvol = owner->volume > 0.0f ? owner->volume : 0.0f;
+      active[active_count] = vo;
+      active_gain[active_count++] = master * pvol;
     }
   }
   float mix_l[AH_OUT_CHUNK];
@@ -2736,9 +2810,23 @@ bool colors_audio_hle_handle(CPUState* cpu, u32 address)
     ah_set_guest_error(cpu, err_ptr, 0);
     if (p)
     {
+      const u32 cue_id = p->plan.cue_id;
+      u64 loop_order = UINT64_MAX;
+      if (cue_id == AH_CUE_SN_BOOST_LOOP)
+      {
+        for (u32 v = 0; v < AH_MAX_VOICES; ++v)
+        {
+          if (g_voices[v].active && g_voices[v].player_idx < AH_MAX_PLAYERS &&
+              &g_players[g_voices[v].player_idx] == p &&
+              g_voices[v].start_order < loop_order)
+            loop_order = g_voices[v].start_order;
+        }
+      }
       ah_player_stop_voices(p);
       p->status = 0;
       p->paused = false;
+      if (cue_id == AH_CUE_SN_BOOST_LOOP)
+        ah_player_stop_older_cue(AH_CUE_SN_BOOST, loop_order, p);
     }
     break;
   }
