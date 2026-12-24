@@ -11,17 +11,8 @@
 #ifndef COLORS_SHADER_HLE_H
 #define COLORS_SHADER_HLE_H
 
-#include "core/cpu.h"
-
-#include <stdbool.h>
-#include <stdint.h>
+#include "hle_support.h"
 
 __attribute__((visibility("hidden"))) bool colors_hle_shader_8058d400(CPUState* cpu);
-
-// Helpers provided by batch_dispatch.c so the shader HLE shares guest-memory
-// validation and the GX staging path used by the rest of the native module.
-__attribute__((visibility("hidden"))) u8* colors_shader_guest_ptr(CPUState* cpu, u32 addr, u32 len);
-__attribute__((visibility("hidden"))) bool colors_shader_gx_stream_ok(CPUState* cpu, u32* gx_out);
-__attribute__((visibility("hidden"))) void colors_shader_gx_stage_bytes(CPUState* cpu, const u8* data, u32 len);
 
 #endif

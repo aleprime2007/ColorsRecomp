@@ -100,7 +100,7 @@ __attribute__((visibility("hidden"))) bool colors_hle_shader_8058d400(CPUState* 
 {
   CPUState* ctx = cpu;
   u32 gx = 0;
-  if (!colors_shader_gx_stream_ok(ctx, &gx))
+  if (!colors_hle_gx_stream_ok(ctx, &gx))
     return false;
   const u32 count_arg = ctx->gpr[7];
   if (count_arg > 0xFFFFu)
@@ -110,12 +110,12 @@ __attribute__((visibility("hidden"))) bool colors_hle_shader_8058d400(CPUState* 
   const bool extra = (flags & 0x01u) != 0u;
   const s32 count = (s32)count_arg;
 
-  const u8* rec_a = colors_shader_guest_ptr(ctx, ctx->gpr[4], 40u);
-  const u8* rec_b = colors_shader_guest_ptr(ctx, ctx->gpr[5], 40u);
+  const u8* rec_a = colors_hle_guest_ptr(ctx, ctx->gpr[4], 40u);
+  const u8* rec_b = colors_hle_guest_ptr(ctx, ctx->gpr[5], 40u);
   if (!rec_a || !rec_b)
     return false;
   const u32 nverts = count >= 0 ? (u32)count + 1u : 0u;
-  const u8* weights = colors_shader_guest_ptr(ctx, ctx->gpr[8], nverts * 8u);
+  const u8* weights = colors_hle_guest_ptr(ctx, ctx->gpr[8], nverts * 8u);
   if (nverts != 0u && !weights)
     return false;
 
@@ -133,7 +133,7 @@ __attribute__((visibility("hidden"))) bool colors_hle_shader_8058d400(CPUState* 
   // GX command 0x98 + 16-bit vertex count for the stream.
   const u16 stream_count = (u16)((count_arg << 1) + 2u);
   u8 setup[3] = {0x98u, (u8)(stream_count >> 8), (u8)stream_count};
-  colors_shader_gx_stage_bytes(ctx, setup, 3u);
+  colors_hle_stage_gx_bytes(ctx, setup, 3u);
 
   u8 buf[1024];
   u32 pos = 0u;
@@ -141,7 +141,7 @@ __attribute__((visibility("hidden"))) bool colors_hle_shader_8058d400(CPUState* 
   {
     if (pos + 40u > sizeof(buf))
     {
-      colors_shader_gx_stage_bytes(ctx, buf, pos);
+      colors_hle_stage_gx_bytes(ctx, buf, pos);
       pos = 0u;
     }
     const u8* w = weights + i * 8u;
@@ -159,7 +159,7 @@ __attribute__((visibility("hidden"))) bool colors_hle_shader_8058d400(CPUState* 
     }
   }
   if (pos != 0u)
-    colors_shader_gx_stage_bytes(ctx, buf, pos);
+    colors_hle_stage_gx_bytes(ctx, buf, pos);
 
   s64 charge = 7 + 14 + 23 + 10 + 2 + 18;
   if (count >= 0)
