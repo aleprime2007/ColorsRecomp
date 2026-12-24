@@ -6,6 +6,6 @@
 /.experiments/
 /extern/wit/
 /.vscode/
-/game/
+/game*/
 /recompiled/
 /*_old/
