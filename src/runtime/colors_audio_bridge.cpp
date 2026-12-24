@@ -85,8 +85,8 @@ extern "C" unsigned long long colors_runtime_hle_virtual_ticks(void);
 extern "C" COLORS_AUDIO_EXPORT unsigned long long colors_runtime_audio_hle_ticks(void)
 {
   // When the runtime's delta-time clock is active it advances at wall-clock
-  // speed even if guest emulation drops below 60 Hz, keeping HLE audio/movie
-  // playback synchronized with the scaled game step.
+  // speed regardless of the guest field rate, keeping HLE audio/movie playback
+  // synchronized and smoothly paced both below and above 60 Hz.
   const unsigned long long virtual_ticks = colors_runtime_hle_virtual_ticks();
   if (virtual_ticks != 0)
     return virtual_ticks;

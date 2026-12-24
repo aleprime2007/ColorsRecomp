@@ -75,6 +75,7 @@ bool s_show_fps_in_title = true;
 bool s_external_ui_common = false;
 std::unique_ptr<BootSessionData> s_boot_session_data;
 std::atomic<unsigned long long> s_hle_virtual_ticks{0};
+std::atomic<long long> s_hle_virtual_anchor_ns{0};
 
 struct AntiAliasingSelection {
   unsigned int samples = 1;
@@ -168,13 +169,20 @@ constexpr u32 COLORS_60FPS_WRITES[] = {0x808F2D97u, 0x8090DB0Bu};
 // The game's update step computes dt = wait_fields / float_at(0x808F2D90) and
 // stores the result at 0x808F2D98.  At the native 60 fps cadence wait_fields
 // is forced to 1 and the divisor is 60, so every update advances 1/60 s.
-// When the host drops below 60 fps, feeding wall time into that divisor keeps
-// the guest's simulation speed tied to real time instead of slowing down.
+// Feeding the measured field time into that divisor keeps the guest simulation
+// at real-time speed whether the VI field rate is below or above 60 Hz.  Small
+// frame-to-frame timing jitter is filtered so gameplay stays smooth, while
+// genuine frame-rate changes snap immediately to avoid speed spikes.
 constexpr u32 COLORS_DT_DIVISOR_ADDRESS = 0x808F2D90u;
 constexpr u32 COLORS_DT_VALUE_ADDRESS = 0x808F2D98u;
 constexpr double COLORS_DT_TICKS_PER_SECOND = 729000000.0;
-constexpr double COLORS_DT_MIN_FRAME_SECONDS = 1.0 / 60.0;
-constexpr double COLORS_DT_MAX_FRAME_SECONDS = 1.0 / 30.0;
+constexpr double COLORS_DT_NOMINAL_FRAME_SECONDS = 1.0 / 60.0;
+constexpr double COLORS_DT_MIN_FRAME_SECONDS = 1.0 / 1000.0;
+constexpr double COLORS_DT_MAX_FRAME_SECONDS = 0.25;
+constexpr double COLORS_DT_SMOOTHING = 0.125;
+constexpr double COLORS_DT_SNAP_RATIO = 0.25;
+constexpr long long COLORS_DT_MAX_EXTRAPOLATION_NS =
+    static_cast<long long>(COLORS_DT_MAX_FRAME_SECONDS * 1000000000.0);
 
 bool EnvBoolean(const char *name, bool fallback) {
   const char *raw = std::getenv(name);
@@ -854,7 +862,26 @@ void AutomationLoop(Runtime& runtime, ImplT& impl, std::stop_token stop_token)
 }  // namespace
 
 extern "C" unsigned long long colors_runtime_hle_virtual_ticks(void) {
-  return s_hle_virtual_ticks.load(std::memory_order_acquire);
+  const unsigned long long anchor_ticks =
+      s_hle_virtual_ticks.load(std::memory_order_acquire);
+  if (anchor_ticks == 0)
+    return 0;
+  const long long anchor_ns =
+      s_hle_virtual_anchor_ns.load(std::memory_order_acquire);
+  if (anchor_ns <= 0)
+    return anchor_ticks;
+  const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  if (now_ns <= anchor_ns)
+    return anchor_ticks;
+  const unsigned long long elapsed_ns =
+      static_cast<unsigned long long>(now_ns - anchor_ns);
+  // A gap means pause, state load or a host stall; keep the clock frozen until
+  // the next VI field re-anchors it without flooding audio/movie playback.
+  if (elapsed_ns > static_cast<unsigned long long>(COLORS_DT_MAX_EXTRAPOLATION_NS))
+    return anchor_ticks;
+  return anchor_ticks + (elapsed_ns * 729ull) / 1000000ull;
 }
 
 struct Runtime::Impl {
@@ -873,8 +900,9 @@ struct Runtime::Impl {
   RuntimeAutomationState automation_state;
   Common::EventHook present_hook;
   Common::EventHook cheat_hook;
-  std::chrono::steady_clock::time_point last_vi_field_time{};
+  long long last_vi_field_ns = 0;
   bool have_last_vi_field_time = false;
+  double smoothed_field_seconds = COLORS_DT_NOMINAL_FRAME_SECONDS;
   unsigned long long hle_virtual_ticks = 0;
   unsigned long long delta_trace_counter = 0;
   bool automation_registered = false;
@@ -1159,6 +1187,7 @@ Runtime::~Runtime() {
   // Drop the per-field cheat write before the CPU thread/core goes away.
   m_impl->cheat_hook = {};
   s_hle_virtual_ticks.store(0, std::memory_order_release);
+  s_hle_virtual_anchor_ns.store(0, std::memory_order_release);
   StopAutomation();
   if (m_impl->booted) {
     Core::Stop(Core::System::GetInstance());
@@ -1195,7 +1224,9 @@ void Runtime::StopAutomation() {
 
 RuntimeRunResult Runtime::Run() {
   s_hle_virtual_ticks.store(0, std::memory_order_release);
+  s_hle_virtual_anchor_ns.store(0, std::memory_order_release);
   m_impl->have_last_vi_field_time = false;
+  m_impl->smoothed_field_seconds = COLORS_DT_NOMINAL_FRAME_SECONDS;
   m_impl->hle_virtual_ticks = 0;
   m_impl->delta_trace_counter = 0;
   if (m_impl->running.exchange(true))
@@ -1259,29 +1290,70 @@ RuntimeRunResult Runtime::Run() {
           if (!delta_time_enabled)
             return;
 
-          // Measure the real field interval.  The first field (and any gap
-          // long enough to be a pause/state-load stall) uses the nominal
-          // 60 Hz step; normal slow frames scale up to a 30 Hz step.
-          const auto now = std::chrono::steady_clock::now();
-          double field_seconds = COLORS_DT_MIN_FRAME_SECONDS;
-          if (impl->have_last_vi_field_time) {
-            const double elapsed =
-                std::chrono::duration<double>(now - impl->last_vi_field_time)
-                    .count();
-            if (elapsed > 0.0 && elapsed < 0.25)
-              field_seconds = std::clamp(elapsed,
-                                         COLORS_DT_MIN_FRAME_SECONDS,
-                                         COLORS_DT_MAX_FRAME_SECONDS);
+          // Measure the actual field interval.  Position first fields and
+          // long gaps (pause/state-load stalls) use the nominal 60 Hz step.
+          // Otherwise the full range is supported, including frame rates above
+          // 60 Hz; only absurd intervals are bounded for numerical safety.
+          const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+          double raw_field_seconds = COLORS_DT_NOMINAL_FRAME_SECONDS;
+          double clock_seconds = COLORS_DT_NOMINAL_FRAME_SECONDS;
+          bool timing_reset = !impl->have_last_vi_field_time;
+          if (!timing_reset)
+          {
+            const long long delta_ns = now_ns - impl->last_vi_field_ns;
+            if (delta_ns > 0)
+            {
+              const double elapsed =
+                  static_cast<double>(delta_ns) / 1000000000.0;
+              if (elapsed <= COLORS_DT_MAX_FRAME_SECONDS)
+              {
+                raw_field_seconds = elapsed;
+                clock_seconds = elapsed;
+              }
+              else
+              {
+                timing_reset = true;
+              }
+            }
+            else
+            {
+              timing_reset = true;
+            }
           }
-          impl->last_vi_field_time = now;
+          impl->last_vi_field_ns = now_ns;
           impl->have_last_vi_field_time = true;
 
-          // Audio and movie HLE consume this virtual guest tick clock instead
-          // of raw CoreTiming so their playback also tracks wall time.
+          if (timing_reset)
+          {
+            impl->smoothed_field_seconds = COLORS_DT_NOMINAL_FRAME_SECONDS;
+          }
+          else
+          {
+            const double diff = raw_field_seconds - impl->smoothed_field_seconds;
+            // Filter ordinary scheduling jitter, but follow sustained frame
+            // rate changes immediately so simulation speed does not lag.
+            if (std::fabs(diff) >
+                COLORS_DT_SNAP_RATIO * impl->smoothed_field_seconds)
+              impl->smoothed_field_seconds = raw_field_seconds;
+            else
+              impl->smoothed_field_seconds += diff * COLORS_DT_SMOOTHING;
+          }
+          const double field_seconds = std::clamp(
+              impl->smoothed_field_seconds, COLORS_DT_MIN_FRAME_SECONDS,
+              COLORS_DT_MAX_FRAME_SECONDS);
+
+          // Audio and movie HLE share a continuous wall-time tick clock
+          // anchored at each VI field.  Between fields the bridge extrapolates
+          // it from steady_clock so audio requests remain evenly paced.
           if (impl->hle_virtual_ticks == 0)
             impl->hle_virtual_ticks = system->GetCoreTiming().GetTicks();
-          impl->hle_virtual_ticks += static_cast<unsigned long long>(
-              std::llround(field_seconds * COLORS_DT_TICKS_PER_SECOND));
+          const unsigned long long clock_delta =
+              static_cast<unsigned long long>(std::llround(
+                  clock_seconds * COLORS_DT_TICKS_PER_SECOND));
+          impl->hle_virtual_ticks += clock_delta;
+          s_hle_virtual_anchor_ns.store(now_ns, std::memory_order_release);
           s_hle_virtual_ticks.store(impl->hle_virtual_ticks,
                                     std::memory_order_release);
 
@@ -1302,8 +1374,10 @@ RuntimeRunResult Runtime::Run() {
               std::memcpy(&guest_dt, &dt_bits, sizeof(guest_dt));
             }
             std::fprintf(stderr,
-                         "[timing] field_ms=%.2f divisor=%.2f guest_dt_ms=%.2f\n",
-                         field_seconds * 1000.0, 1.0 / field_seconds,
+                         "[timing] raw_ms=%.2f step_ms=%.2f divisor=%.2f "
+                         "guest_dt_ms=%.2f\n",
+                         raw_field_seconds * 1000.0, field_seconds * 1000.0,
+                         1.0 / field_seconds,
                          static_cast<double>(guest_dt) * 1000.0);
           }
         });
@@ -1358,6 +1432,7 @@ RuntimeRunResult Runtime::Run() {
   m_impl->platform->MainLoop();
   m_impl->cheat_hook = {};
   s_hle_virtual_ticks.store(0, std::memory_order_release);
+  s_hle_virtual_anchor_ns.store(0, std::memory_order_release);
   title_thread.request_stop();
   if (title_thread.joinable())
     title_thread.join();

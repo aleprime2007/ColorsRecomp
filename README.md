@@ -9,7 +9,7 @@ Sonic Colors Recompiled is a project that aims to port the original **Sonic Colo
 
 - **Support for 4K**
 - **60 FPS**
-- **Delta-time pacing below 60 FPS**
+- **Delta-time pacing for variable frame rates**
 - **Widescreen Support (Extremely Experimental)**
 - **Graphics Mods and Custom Texture Loading**
 - **Dynamic Input Textures (controller button prompts)**
@@ -56,15 +56,17 @@ dropdown, or `--anti-aliasing <mode>`. `MSAAxN` uses multisampling and
 
 ## Delta-time pacing
 
-With the 60 FPS patch enabled, the runtime measures each VI field interval and
-feeds it back into the game's step-length divisor (`0x808F2D90`). At 60 FPS
-this is the normal 1/60 s step. If host framerate drops, the game step scales
-up with wall time (clamped to 1/30 s, the original 30 FPS step) so gameplay does
-not slow down. The HLE audio/movie clock is scaled by the same delta, keeping
-audio playback and SFD movies in real time.
+With the 60 FPS patch enabled, the runtime measures the real VI field interval
+and feeds it back into the game's step-length divisor (`0x808F2D90`). At 60 FPS
+this is the normal 1/60 s step. The game step scales with wall time both below
+and above 60 FPS, so simulation speed stays at 100% even when the host runs at
+higher frame rates. Short-term timing jitter is smoothed, while sustained frame
+rate changes are followed immediately. The HLE audio/movie clock uses a
+continuous wall-time tick clock anchored to the same field timing, keeping audio
+playback and SFD movies in real time without bursts or stutter.
 
 Disable with `COLORS_DELTA_TIME=0`; `COLORS_DELTA_TIME_TRACE=1` logs the
-measured field time, divisor, and resulting guest `dt`.
+measured raw field time, smoothed step, divisor, and resulting guest `dt`.
 
 ## Building
 
