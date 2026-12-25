@@ -266,12 +266,17 @@ if(NOT COLORS_RUNTIME_ONLY)
     file(MAKE_DIRECTORY "${COLORS_MODULE_STAGE_DIR}")
 
     function(colors_stage_generated source destination)
-        file(REMOVE "${destination}")
+        file(REMOVE_RECURSE "${destination}")
+        get_filename_component(_colors_destination_dir "${destination}" DIRECTORY)
+        file(MAKE_DIRECTORY "${_colors_destination_dir}")
         file(CREATE_LINK "${source}" "${destination}" SYMBOLIC RESULT _colors_link)
         if(_colors_link)
-            get_filename_component(_colors_destination_dir "${destination}" DIRECTORY)
-            file(MAKE_DIRECTORY "${_colors_destination_dir}")
-            file(COPY "${source}" DESTINATION "${_colors_destination_dir}")
+            if(IS_DIRECTORY "${source}")
+                file(MAKE_DIRECTORY "${destination}")
+                file(COPY "${source}/" DESTINATION "${destination}")
+            else()
+                file(COPY "${source}" DESTINATION "${_colors_destination_dir}")
+            endif()
         endif()
     endfunction()
 
@@ -279,18 +284,10 @@ if(NOT COLORS_RUNTIME_ONLY)
                            "${COLORS_MODULE_STAGE_DIR}/generated_smc.txt")
     colors_stage_generated("${COLORS_GAME_DOL}"
                            "${COLORS_MODULE_STAGE_DIR}/main.dol")
-    # generated.h and chunks are staged as writable copies and run through
-    # tools/optimize_generated.py (see the script for the rewrites).  Keeping
-    # the transform tracked here means it survives a clean build without
-    # depending on edits to the ignored DolRecomp output directory.
-    find_program(COLORS_PYTHON3 NAMES python3 REQUIRED)
-    execute_process(
-        COMMAND "${COLORS_PYTHON3}" "${CMAKE_SOURCE_DIR}/tools/optimize_generated.py"
-                "${COLORS_GENERATED_DIR}" "${COLORS_MODULE_STAGE_DIR}"
-        RESULT_VARIABLE _colors_optimize_result)
-    if(NOT _colors_optimize_result EQUAL 0)
-        message(FATAL_ERROR "tools/optimize_generated.py failed")
-    endif()
+    colors_stage_generated("${COLORS_GENERATED_DIR}/generated.h"
+                           "${COLORS_MODULE_STAGE_DIR}/generated.h")
+    colors_stage_generated("${COLORS_GENERATED_DIR}/chunks"
+                           "${COLORS_MODULE_STAGE_DIR}/chunks")
     if(EXISTS "${COLORS_GENERATED_DIR}/generated.c")
         colors_stage_generated("${COLORS_GENERATED_DIR}/generated.c"
                                "${COLORS_MODULE_STAGE_DIR}/generated.c")
@@ -345,6 +342,7 @@ if(NOT COLORS_RUNTIME_ONLY)
         -DCOLORS_SHADER_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/shader_hle.c
         -DCOLORS_RENDER2D_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/render2d_hle.c
         -DCOLORS_MOVIE_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/movie_hle.c
+        -DCOLORS_PLAYER_HLE_SOURCE=${CMAKE_SOURCE_DIR}/src/module/player_hle.c
         -DCOLORS_MODULE_TARGET=${COLORS_MODULE_NAME})
     if(COLORS_MODULE_COMPILER)
         list(APPEND COLORS_MODULE_CONFIGURE_ARGS

@@ -63,6 +63,7 @@
 #include "movie_hle.h"
 #include "shader_hle.h"
 #include "render2d_hle.h"
+#include "player_hle.h"
 #include "generated.h"
 
 #include <math.h>
@@ -1975,9 +1976,9 @@ static inline bool colors_sdk_pat_ptr_load_f32(CPUState* ctx, u8 src_reg, s32 of
 }
 
 typedef bool (*ColorsSdkHleHandler)(CPUState*);
-static ColorsSdkHleHandler s_sdk_hle_handlers[256];
-static u8 s_sdk_hle_next_id;
-static u8 s_sdk_hle_ids[COLORS_CHUNK_COUNT][COLORS_CHUNK_SIZE / 4u];
+static ColorsSdkHleHandler s_sdk_hle_handlers[65536];
+static u16 s_sdk_hle_next_id;
+static u16 s_sdk_hle_ids[COLORS_CHUNK_COUNT][COLORS_CHUNK_SIZE / 4u];
 static bool s_sdk_hle_ready;
 
 __attribute__((visibility("hidden"))) bool colors_hle_at_80348b90(CPUState* cpu)
@@ -4399,9 +4400,9 @@ static void colors_sdk_hle_add(u32 address, ColorsSdkHleHandler fn)
   const u32 local = address - COLORS_CHUNK_BASE;
   if (local >= COLORS_CHUNK_SPAN || (local & 3u) != 0u)
     return;
-  if (s_sdk_hle_next_id == 255u)
+  if (s_sdk_hle_next_id == 65535u)
     return;
-  const u8 id = ++s_sdk_hle_next_id;
+  const u16 id = ++s_sdk_hle_next_id;
   s_sdk_hle_handlers[id] = fn;
   const u32 index = local >> 14;
   s_sdk_hle_ids[index][(local & (COLORS_CHUNK_SIZE - 1u)) >> 2] = id;
@@ -4416,6 +4417,15 @@ static void colors_sdk_hle_init(void)
     colors_sdk_hle_add(s_sdk_hle_registry[i].address, s_sdk_hle_registry[i].fn);
   for (size_t i = 0; i < sizeof(s_sdk_hle_linear_registry) / sizeof(s_sdk_hle_linear_registry[0]); ++i)
     colors_sdk_hle_add(s_sdk_hle_linear_registry[i].address, s_sdk_hle_linear_registry[i].fn);
+  const char* player_hle = getenv("COLORS_PLAYER_HLE");
+  if (!player_hle || !*player_hle ||
+      !(player_hle[0] == '0' || player_hle[0] == 'n' || player_hle[0] == 'N' ||
+        player_hle[0] == 'f' || player_hle[0] == 'F'))
+  {
+    for (unsigned i = 0; i < colors_player_hle_entry_count; ++i)
+      colors_sdk_hle_add(colors_player_hle_entries[i].address,
+                         colors_player_hle_entries[i].fn);
+  }
 }
 
 
@@ -4462,7 +4472,7 @@ static inline bool colors_ext_hle_call(CPUState* cpu, u32 address)
 static inline __attribute__((always_inline)) bool colors_sdk_hle_try(CPUState* cpu, u32 address, u32 offset, u32 index)
 {
   const u32 local = offset & (COLORS_CHUNK_SIZE - 1u);
-  const u8 id = s_sdk_hle_ids[index][local >> 2];
+  const u16 id = s_sdk_hle_ids[index][local >> 2];
   if (id == 0u)
     return false;
   ColorsSdkHleHandler fn = s_sdk_hle_handlers[id];
@@ -4483,7 +4493,7 @@ int colors_hle_direct_call(CPUState* cpu, u32 address)
   if (__builtin_expect(offset < COLORS_CHUNK_SPAN, 1))
   {
     const u32 index = offset >> 14;
-    const u8 id = s_sdk_hle_ids[index][(offset & (COLORS_CHUNK_SIZE - 1u)) >> 2];
+    const u16 id = s_sdk_hle_ids[index][(offset & (COLORS_CHUNK_SIZE - 1u)) >> 2];
     if (__builtin_expect(id != 0u, 1))
     {
       ColorsSdkHleHandler fn = s_sdk_hle_handlers[id];
@@ -4567,9 +4577,8 @@ static void colors_init_chunk_fns(void)
   for (u32 i = 0; i < COLORS_CHUNK_COUNT; ++i)
   {
     const u32 base = COLORS_CHUNK_BASE + i * COLORS_CHUNK_SIZE;
-    const uintptr_t fn = (uintptr_t)dolrecomp_find_original(base);
-    const u8* ids = s_sdk_hle_ids[i];
-    u8 any = 0;
+    const u16* ids = s_sdk_hle_ids[i];
+    u16 any = 0;
     for (u32 k = 0; k < COLORS_CHUNK_SIZE / 4u; ++k)
       any |= ids[k];
     uintptr_t flags = any != 0u ? 1u : 0u;
@@ -4577,39 +4586,23 @@ static void colors_init_chunk_fns(void)
         colors_range_overlaps(base, base + COLORS_CHUNK_SIZE, 0x805ed000u, 0x805ee000u) ||
         colors_range_overlaps(base, base + COLORS_CHUNK_SIZE, 0x805fd000u, 0x80601000u))
       flags |= 2u;
-    s_chunk_entries[i] = fn | flags;
+    s_chunk_entries[i] = flags;
   }
-}
-
-static inline DolRecompFunction colors_lookup_block(u32 address)
-{
-  const u32 offset = address - COLORS_CHUNK_BASE;
-  if (offset < COLORS_CHUNK_SPAN && (offset & 3u) == 0u)
-    return (DolRecompFunction)(s_chunk_entries[offset >> 14] & ~(uintptr_t)7u);
-  if (address >= 0x80004000u && address < 0x80006720u &&
-      ((address - 0x80004000u) & 3u) == 0u)
-    return func_80004000;
-  return 0;
 }
 
 static inline int colors_dispatch_block(CPUState* ctx, u32 address)
 {
-  DolRecompFunction fn = colors_lookup_block(address);
-  if (fn)
-  {
-    ctx->pc = address;
-    fn(ctx);
+  ctx->pc = address;
+  if (dolrecomp_call(ctx, address))
     return 1;
-  }
-  u32 alias;
-  if (dolrecomp_physical_pc_alias(ctx, address, &alias))
+  if (address < ctx->ram_size)
   {
-    fn = colors_lookup_block(alias);
-    if (fn)
+    const u32 alias = address | GC_RAM_BASE;
+    if (alias != address)
     {
       ctx->pc = alias;
-      fn(ctx);
-      return 1;
+      if (dolrecomp_call(ctx, alias))
+        return 1;
     }
   }
   ctx->pc = address;
@@ -4632,11 +4625,9 @@ static inline __attribute__((always_inline)) int colors_run_block_impl(CPUState*
       if ((flags & 2u) != 0u && colors_ext_hle_call(ctx, address))
         return 1;
     }
-    const DolRecompFunction fn = (DolRecompFunction)(entry & ~(uintptr_t)7u);
-    if (!fn)
-      return 0;
     ctx->pc = address;
-    fn(ctx);
+    if (!dolrecomp_call(ctx, address))
+      return 0;
     return 1;
   }
   if (colors_hle_call(ctx, address))
