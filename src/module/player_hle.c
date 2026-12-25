@@ -90,10 +90,7 @@ static inline bool ph_store_f32(CPUState* cpu, u32 addr, u8 fpr)
 
 static inline bool ph_load_ptr_field(CPUState* cpu, u32 base, u32 off, u32* out)
 {
-  u32 ptr;
-  if (!ph_read32(cpu, base + off, &ptr))
-    return false;
-  return ph_read32(cpu, ptr, out);
+  return ph_read32(cpu, base + off, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -173,13 +170,22 @@ static bool ph_copy_words(CPUState* cpu, u32 dst, u32 src, u32 words,
 {
   if (((dst | src) & 3u) != 0u)
     return false;
+  if (psq_store &&
+      ((cpu->hid2 & PPC_HID2_LSQE) == 0u ||
+       ((cpu->gqr[0] >> 16) & 7u) != 0u || (cpu->gqr[0] & 7u) != 0u))
+    return false;
   const u8* s = colors_hle_guest_ptr(cpu, src, words * 4u);
   u8* d = colors_hle_guest_ptr(cpu, dst, words * 4u);
   if (!s || !d)
     return false;
+  u32 vals[8];
+  if (words > 8u)
+    return false;
+  for (u32 i = 0; i < words; ++i)
+    vals[i] = ph_be32(s + i * 4u);
   for (u32 i = 0; i < words; ++i)
   {
-    u32 bits = ph_be32(s + i * 4u);
+    u32 bits = vals[i];
     if (psq_store)
       bits = ph_psq_roundtrip_bits(bits);
     ph_put_be32(d + i * 4u, bits);
@@ -192,8 +198,9 @@ static bool ph_80029714(CPUState* cpu)
   if (!ph_fp_ok(cpu))
     return false;
   const u32 base = cpu->gpr[3];
-  if (!ph_write8(cpu, base + 0xb8u, 1u) ||
-      !ph_write32(cpu, base + 0xbcu, 0u))
+  if (!ph_load_f32(cpu, cpu->gpr[2] + (u32)(s32)(-32328), 0u) ||
+      !ph_write8(cpu, base + 0xb8u, 1u) ||
+      !ph_store_f32(cpu, base + 0xbcu, 0u))
     return false;
   cpu->downcount -= 7;
   return true;
@@ -378,19 +385,19 @@ static bool ph_80032b04_nop(CPUState* cpu) { return ph_nop_leaf(cpu); }
 static bool ph_ret0_leaf(CPUState* cpu) { return ph_const_leaf(cpu, 0u); }
 static bool ph_ret1_leaf(CPUState* cpu) { return ph_const_leaf(cpu, 1u); }
 static bool ph_retm1_leaf(CPUState* cpu) { return ph_const_leaf(cpu, 0xFFFFFFFFu); }
-static bool ph_800326f4(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759de8u); }
-static bool ph_80032700(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759df4u); }
-static bool ph_8003270c(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e08u); }
-static bool ph_80032718(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e14u); }
-static bool ph_8003272c(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e28u); }
+static bool ph_800326f4(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769de8u); }
+static bool ph_80032700(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769df4u); }
+static bool ph_8003270c(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769e08u); }
+static bool ph_80032718(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769e14u); }
+static bool ph_8003272c(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769e28u); }
 static bool ph_80032740(CPUState* cpu)
 {
   cpu->gpr[3] = cpu->gpr[13] + (u32)(s32)(-32660);
   cpu->downcount -= 1;
   return true;
 }
-static bool ph_80032748(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e38u); }
-static bool ph_80032754(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e48u); }
+static bool ph_80032748(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769e38u); }
+static bool ph_80032754(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769e48u); }
 
 const ColorsPlayerHleEntry colors_player_hle_entries[] = {
   { 0x8002e020u, ph_8002e020 },
