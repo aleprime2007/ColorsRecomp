@@ -385,19 +385,20 @@ static bool ph_80032b04_nop(CPUState* cpu) { return ph_nop_leaf(cpu); }
 static bool ph_ret0_leaf(CPUState* cpu) { return ph_const_leaf(cpu, 0u); }
 static bool ph_ret1_leaf(CPUState* cpu) { return ph_const_leaf(cpu, 1u); }
 static bool ph_retm1_leaf(CPUState* cpu) { return ph_const_leaf(cpu, 0xFFFFFFFFu); }
-static bool ph_800326f4(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769de8u); }
-static bool ph_80032700(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769df4u); }
-static bool ph_8003270c(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769e08u); }
-static bool ph_80032718(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769e14u); }
-static bool ph_8003272c(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769e28u); }
+// lis 0x80760000 followed by a negative addi; e.g. -25112 -> 0x80759DE8.
+static bool ph_800326f4(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759de8u); }
+static bool ph_80032700(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759df4u); }
+static bool ph_8003270c(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e08u); }
+static bool ph_80032718(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e14u); }
+static bool ph_8003272c(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e28u); }
 static bool ph_80032740(CPUState* cpu)
 {
   cpu->gpr[3] = cpu->gpr[13] + (u32)(s32)(-32660);
   cpu->downcount -= 1;
   return true;
 }
-static bool ph_80032748(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769e38u); }
-static bool ph_80032754(CPUState* cpu) { return ph_const_leaf(cpu, 0x80769e48u); }
+static bool ph_80032748(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e38u); }
+static bool ph_80032754(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e48u); }
 
 const ColorsPlayerHleEntry colors_player_hle_entries[] = {
   { 0x8002e020u, ph_8002e020 },
