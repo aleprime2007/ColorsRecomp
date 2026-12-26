@@ -1,8 +1,8 @@
-![Sonic Colors Recompiled Logo](resources/logo.png)
+![Colors Recompiled Logo](resources/logo.png)
 
 ---
 
-Sonic Colors Recompiled is a project that aims to port the original **Sonic Colors** from the Nintendo Wii to PC. It runs the game on **ModernGekko**, a Dolphin-derived runtime for static recompilations.
+Colors Recompiled is a project that aims to port the original **Sonic Colors** from the Nintendo Wii to PC. It runs the game on **ModernGekko**, a Dolphin-derived runtime for static recompilations.
 
 ## Installation
 
@@ -12,7 +12,7 @@ To install the game you must dump your own copy of Sonic Colors from a Nintendo 
 
 ### Step 2: Download the executable
 
-Download the latest release of the Sonic Colors Recompiled executable [here](https://github.com/aleprime2007/ColorsRecomp/releases/latest).
+Download the latest release of the Colors Recompiled executable [here](https://github.com/aleprime2007/ColorsRecomp/releases/latest).
 
 ### Step 3: Install the game
 
