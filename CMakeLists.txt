@@ -842,7 +842,7 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
             "${_moderngekko_sdk_lib}")
     endif()
     target_link_libraries(ColorsRecomp PRIVATE
-        ModernGekko::Runtime core uicommon imgui ${_moderngekko_sdl_target})
+        ModernGekko::Runtime discio core uicommon imgui ${_moderngekko_sdl_target})
     set_target_properties(ColorsRecomp PROPERTIES
         OUTPUT_NAME "${MODERNGEKKO_RUNNER_OUTPUT_NAME}")
     target_compile_definitions(ColorsRecomp PRIVATE
@@ -886,6 +886,14 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
             "${MODERNGEKKO_DOL_PATCH_MANIFEST}" NAME)
         target_compile_definitions(ColorsRecomp PRIVATE
             MODERNGEKKO_DOL_PATCH_MANIFEST="patches/${_moderngekko_dol_patch_name}")
+    endif()
+    if(MODERNGEKKO_DISC_PREPARER_OUTPUT_NAME)
+        target_compile_definitions(ColorsRecomp PRIVATE
+            MODERNGEKKO_DISC_PREPARER_FILENAME="${MODERNGEKKO_DISC_PREPARER_OUTPUT_NAME}")
+    endif()
+    if(MODERNGEKKO_ACCEPTED_SOURCE_DISC_ID)
+        target_compile_definitions(ColorsRecomp PRIVATE
+            MODERNGEKKO_ACCEPTED_SOURCE_DISC_ID="${MODERNGEKKO_ACCEPTED_SOURCE_DISC_ID}")
     endif()
     add_custom_command(TARGET ColorsRecomp POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory

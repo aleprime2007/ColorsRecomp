@@ -7,7 +7,12 @@
 #include "netplay_session.hpp"
 
 #include "Common/StringUtil.h"
+#include "DiscIO/DiscExtractor.h"
+#include "DiscIO/Filesystem.h"
+#include "DiscIO/Volume.h"
 
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <csignal>
@@ -16,10 +21,18 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#if defined(MODERNGEKKO_DISC_PREPARER_FILENAME) && \
+    defined(MODERNGEKKO_ACCEPTED_SOURCE_DISC_ID) && \
+    defined(MODERNGEKKO_REQUIRED_DISC_ID)
+#include <SDL3/SDL.h>
+#endif
 
 #if defined(_WIN32)
 // For the affinity/priority setup in main(). WIN32_LEAN_AND_MEAN keeps the
@@ -45,7 +58,7 @@ void HandleStopSignal(int) { s_stop_requested = 1; }
 
 void Usage() {
   std::cerr << "usage: " MODERNGEKKO_RUNNER_NAME
-               " [--game <extracted-root>] [--module <path>]\n"
+               " [--install <disc-image>] [--game <extracted-root>] [--module <path>]\n"
                "       [--user-dir <path>] [--title <text>] [--load-state <path>]\n"
                "       [--graphics <backend>] [--audio <backend>]\n"
                "       [--mods <directory>] [--no-mods]\n"
@@ -59,20 +72,27 @@ void Usage() {
                "[--netplay-port <port>]\n"
                "       [--nickname <name>] [--buffer <auto|1-20>] "
                "[--controller <device>]...\n"
+               "       --install <disc-image> extracts a supported ROM image "
+               "into the user directory and exits.\n"
                "       With no --game, boots <user-dir>/Game, or the path in "
                "<user-dir>/default-game.txt when present.\n";
 }
 
 std::filesystem::path
-ReadDefaultGame(const std::filesystem::path &user_directory,
+DefaultGameFile(const std::filesystem::path &user_directory,
                 const std::filesystem::path &executable_directory) {
 #ifdef MODERNGEKKO_PORTABLE_DEFAULT_GAME
-  const std::filesystem::path default_file =
-      executable_directory / "default-game.txt";
+  return executable_directory / "default-game.txt";
 #else
-  const std::filesystem::path default_file =
-      user_directory / "default-game.txt";
+  return user_directory / "default-game.txt";
 #endif
+}
+
+std::filesystem::path
+ReadDefaultGame(const std::filesystem::path &user_directory,
+                const std::filesystem::path &executable_directory) {
+  const std::filesystem::path default_file =
+      DefaultGameFile(user_directory, executable_directory);
   std::ifstream file(default_file);
   std::string path;
   std::getline(file, path);
@@ -172,6 +192,310 @@ std::filesystem::path ExecutableDirectory(const char *argv0) {
   return ec ? std::filesystem::current_path() : executable.parent_path();
 }
 
+bool WriteDefaultGame(const std::filesystem::path &user_directory,
+                      const std::filesystem::path &executable_directory,
+                      const std::filesystem::path &game,
+                      std::string *error) {
+  const std::filesystem::path destination =
+      DefaultGameFile(user_directory, executable_directory);
+  std::error_code ec;
+  std::filesystem::create_directories(destination.parent_path(), ec);
+  std::ofstream file(destination, std::ios::trunc);
+  if (!file) {
+    if (error)
+      *error = "can't save default-game.txt";
+    return false;
+  }
+  std::filesystem::path stored = game;
+#ifdef MODERNGEKKO_PORTABLE_DEFAULT_GAME
+  const std::filesystem::path relative =
+      std::filesystem::relative(game, executable_directory, ec);
+  if (!ec && !relative.empty())
+    stored = relative;
+#endif
+  file << stored.string() << '\n';
+  return static_cast<bool>(file);
+}
+
+std::string RequiredGameError(const moderngekko::GameMetadata &metadata) {
+#ifdef MODERNGEKKO_REQUIRED_DISC_ID
+  if (!IsAcceptedDiscId(metadata.disc_id)) {
+    return "expected disc ID " MODERNGEKKO_REQUIRED_DISC_ID ", found " +
+           metadata.disc_id;
+  }
+#endif
+#ifdef MODERNGEKKO_REQUIRED_DOL_SHA256
+  if (metadata.dol_sha256 != MODERNGEKKO_REQUIRED_DOL_SHA256)
+    return "main DOL does not match the pinned release";
+#endif
+#ifdef MODERNGEKKO_REQUIRED_REL_SHA256
+  if (metadata.rel_sha256 != MODERNGEKKO_REQUIRED_REL_SHA256)
+    return "_Main.rel does not match the pinned release";
+#endif
+#ifdef MODERNGEKKO_REQUIRED_ASSETS_SHA256
+  if (metadata.assets_sha256 != MODERNGEKKO_REQUIRED_ASSETS_SHA256)
+    return "game assets do not match the pinned release";
+#endif
+  return {};
+}
+
+bool ApplyBundledDolPatch(const std::filesystem::path &game_root,
+                          const std::filesystem::path &release_directory,
+                          bool *changed, std::string *error) {
+#ifdef MODERNGEKKO_DOL_PATCH_MANIFEST
+  if (game_root.empty() || !std::filesystem::is_directory(game_root)) {
+    *changed = false;
+    return true;
+  }
+  return moderngekko::frontend::ApplyDolPatchManifest(
+      game_root / "sys" / "main.dol",
+      release_directory / MODERNGEKKO_DOL_PATCH_MANIFEST, changed, error);
+#else
+  (void)game_root;
+  (void)release_directory;
+  (void)changed;
+  (void)error;
+  *changed = false;
+  return true;
+#endif
+}
+
+std::optional<std::filesystem::path>
+PrepareInstallDisc(const std::filesystem::path &image,
+                   const std::filesystem::path &user_directory,
+                   const std::filesystem::path &release_directory,
+                   std::string *error) {
+  std::unique_ptr<DiscIO::Volume> source =
+      DiscIO::CreateVolume(image.string());
+  if (!source) {
+    *error = "Dolphin rejected the selected disc image";
+    return std::nullopt;
+  }
+  const std::string source_id = source->GetGameID(source->GetGamePartition());
+#ifdef MODERNGEKKO_REQUIRED_DISC_ID
+  if (IsAcceptedDiscId(source_id))
+    return image;
+#endif
+#if defined(MODERNGEKKO_DISC_PREPARER_FILENAME) && \
+    defined(MODERNGEKKO_ACCEPTED_SOURCE_DISC_ID) && \
+    defined(MODERNGEKKO_REQUIRED_DISC_ID)
+  if (source_id != MODERNGEKKO_ACCEPTED_SOURCE_DISC_ID) {
+    *error = "expected clean " MODERNGEKKO_ACCEPTED_SOURCE_DISC_ID " or patched " MODERNGEKKO_REQUIRED_DISC_ID
+             "; selected " + source_id;
+    return std::nullopt;
+  }
+  const std::filesystem::path output =
+      user_directory / "Setup" / "SonicRidersTE-2.4.6.1.iso";
+  std::error_code ec;
+  std::filesystem::create_directories(output.parent_path(), ec);
+  if (ec) {
+    *error = "can't create setup directory: " + ec.message();
+    return std::nullopt;
+  }
+  std::cout << "Applying Tournament Edition 2.4.6.1...\n";
+  const std::filesystem::path preparer =
+      release_directory / MODERNGEKKO_DISC_PREPARER_FILENAME;
+  const std::array<std::string, 5> storage = {
+      preparer.string(), "--input", image.string(), "--output", output.string()};
+  std::array<const char *, 6> arguments{};
+  for (std::size_t i = 0; i < storage.size(); ++i)
+    arguments[i] = storage[i].c_str();
+  SDL_Process *process = SDL_CreateProcess(arguments.data(), false);
+  if (!process) {
+    *error = "can't start Tournament Edition patcher: " +
+             std::string(SDL_GetError());
+    return std::nullopt;
+  }
+  int exit_code = 1;
+  const bool waited = SDL_WaitProcess(process, true, &exit_code);
+  SDL_DestroyProcess(process);
+  if (!waited || exit_code != 0) {
+    *error = "Tournament Edition patching failed";
+    return std::nullopt;
+  }
+  return output;
+#else
+  *error = "this disc is not the pinned patched release";
+  return std::nullopt;
+#endif
+}
+
+int InstallGameFromImage(const std::filesystem::path &image_argument,
+                         const std::filesystem::path &user_directory,
+                         const std::filesystem::path &release_directory) {
+  std::error_code ec;
+  const std::filesystem::path image =
+      std::filesystem::absolute(image_argument, ec);
+  const std::filesystem::path image_path = ec ? image_argument : image;
+  ec.clear();
+  if (!std::filesystem::is_regular_file(image_path, ec) || ec) {
+    std::cerr << "disc image not found: " << image_argument.string() << '\n';
+    return 2;
+  }
+
+  std::cout << "Opening " << image_path.string() << "...\n";
+  std::string preparation_error;
+  const std::optional<std::filesystem::path> prepared =
+      PrepareInstallDisc(image_path, user_directory, release_directory,
+                         &preparation_error);
+  if (!prepared) {
+    std::cerr << "install failed: " << preparation_error << '\n';
+    return 1;
+  }
+  std::unique_ptr<DiscIO::Volume> volume =
+      DiscIO::CreateVolume(prepared->string());
+  if (!volume) {
+    std::cerr << "install failed: Dolphin rejected the prepared disc image\n";
+    return 1;
+  }
+  const DiscIO::Partition partition = volume->GetGamePartition();
+  const DiscIO::FileSystem *filesystem = volume->GetFileSystem(partition);
+  if (!filesystem || !filesystem->IsValid()) {
+    std::cerr << "install failed: Dolphin could not read the game partition filesystem\n";
+    return 1;
+  }
+  const std::string disc_id = volume->GetGameID(partition);
+  if (disc_id.size() != 6) {
+    std::cerr << "install failed: the selected image has an invalid disc ID\n";
+    return 1;
+  }
+#ifdef MODERNGEKKO_REQUIRED_DISC_ID
+  if (!IsAcceptedDiscId(disc_id)) {
+    std::cerr << "install failed: this build requires disc ID "
+              << MODERNGEKKO_REQUIRED_DISC_ID
+              << " (or a configured regional disc ID); selected " << disc_id
+              << '\n';
+    return 1;
+  }
+#endif
+
+#ifdef MODERNGEKKO_PORTABLE_DEFAULT_GAME
+  const std::filesystem::path games_directory = release_directory;
+  const std::filesystem::path output = games_directory / "Game";
+#else
+  const std::filesystem::path games_directory = user_directory / "games";
+  const std::filesystem::path output = games_directory / disc_id;
+#endif
+  if (std::filesystem::is_directory(output, ec)) {
+    bool changed = false;
+    std::string patch_error;
+    if (!ApplyBundledDolPatch(output, release_directory, &changed,
+                              &patch_error)) {
+      std::cerr << "install failed: existing extraction patching failed: "
+                << patch_error << '\n';
+      return 1;
+    }
+  }
+  const auto existing = moderngekko::InspectGame(output);
+  if (existing && RequiredGameError(*existing.metadata).empty()) {
+    std::string error;
+    if (!WriteDefaultGame(user_directory, release_directory, output, &error)) {
+      std::cerr << "install failed: " << error << '\n';
+      return 1;
+    }
+    std::cout << "Game already installed: " << output.string() << '\n';
+    return 0;
+  }
+
+  // Also accept a manually prepared install already selected by default-game.txt
+  // or the legacy <user-dir>/Game location.
+  std::filesystem::path default_target =
+      ReadDefaultGame(user_directory, release_directory);
+  if (default_target.empty())
+    default_target = DefaultGameRoot(user_directory, release_directory);
+  if (default_target != output) {
+    const auto existing_default = moderngekko::InspectGame(default_target);
+    if (existing_default && existing_default.metadata->disc_id == disc_id &&
+        RequiredGameError(*existing_default.metadata).empty()) {
+      std::string error;
+      if (!WriteDefaultGame(user_directory, release_directory, default_target,
+                            &error)) {
+        std::cerr << "install failed: " << error << '\n';
+        return 1;
+      }
+      std::cout << "Game already installed: " << default_target.string()
+                << '\n';
+      return 0;
+    }
+  }
+
+  const std::filesystem::path staging =
+      games_directory / (disc_id + ".extracting");
+  std::filesystem::remove_all(staging, ec);
+  ec.clear();
+  std::filesystem::create_directories(staging / "files", ec);
+  if (ec) {
+    std::cerr << "install failed: can't create extraction directory: "
+              << ec.message() << '\n';
+    return 1;
+  }
+
+  std::cout << "Extracting system data...\n";
+  if (!DiscIO::ExportSystemData(*volume, partition, staging.string())) {
+    std::filesystem::remove_all(staging, ec);
+    std::cerr << "install failed: Dolphin failed while extracting the disc system data\n";
+    return 1;
+  }
+
+  std::cout << "Extracting game files...\n";
+  const unsigned total =
+      std::max(1u, filesystem->GetRoot().GetTotalChildren());
+  unsigned completed = 0;
+  DiscIO::ExportDirectory(
+      *volume, partition, filesystem->GetRoot(), true, "",
+      (staging / "files").string(),
+      [&](const std::string &path) {
+        (void)path;
+        ++completed;
+        if (completed % 32u == 0u || completed == total) {
+          std::cout << "  Extracted " << completed << " / " << total
+                    << " items\n";
+        }
+        return false;
+      });
+
+  bool dol_changed = false;
+  std::string dol_patch_error;
+  if (!ApplyBundledDolPatch(staging, release_directory, &dol_changed,
+                            &dol_patch_error)) {
+    std::filesystem::remove_all(staging, ec);
+    std::cerr << "install failed: extracted DOL patching failed: "
+              << dol_patch_error << '\n';
+    return 1;
+  }
+  const auto inspected = moderngekko::InspectGame(staging);
+  if (!inspected) {
+    std::filesystem::remove_all(staging, ec);
+    std::cerr << "install failed: extracted game validation failed: "
+              << inspected.error << '\n';
+    return 1;
+  }
+  const std::string identity_error = RequiredGameError(*inspected.metadata);
+  if (!identity_error.empty()) {
+    std::filesystem::remove_all(staging, ec);
+    std::cerr << "install failed: extracted game validation failed: "
+              << identity_error << '\n';
+    return 1;
+  }
+
+  std::filesystem::remove_all(output, ec);
+  ec.clear();
+  std::filesystem::rename(staging, output, ec);
+  if (ec) {
+    std::filesystem::remove_all(staging, ec);
+    std::cerr << "install failed: can't publish extracted game: "
+              << ec.message() << '\n';
+    return 1;
+  }
+  std::string error;
+  if (!WriteDefaultGame(user_directory, release_directory, output, &error)) {
+    std::cerr << "install failed: " << error << '\n';
+    return 1;
+  }
+  std::cout << "Installation complete: " << output.string() << '\n';
+  return 0;
+}
+
 void SetEnvironment(const char *name, const char *value) {
 #if defined(_WIN32)
   _putenv_s(name, value);
@@ -200,6 +524,7 @@ int RunMain(int argc, char **argv) {
   std::optional<bool> cli_graphics_mods;
   std::optional<bool> cli_custom_textures;
   std::optional<std::string> cli_anti_aliasing;
+  std::optional<std::filesystem::path> install_image;
   std::optional<moderngekko::frontend::NetplayRole> netplay_role;
   std::string netplay_address;
   std::optional<std::uint16_t> netplay_port;
@@ -217,6 +542,8 @@ int RunMain(int argc, char **argv) {
     };
     if (arg == "--game")
       config.game_root = value("--game");
+    else if (arg == "--install")
+      install_image = std::filesystem::path(value("--install"));
     else if (arg == "--module")
       module_path = value("--module");
     else if (arg == "--user-dir")
@@ -312,6 +639,10 @@ int RunMain(int argc, char **argv) {
       Usage();
       return 2;
     }
+  }
+  if (install_image) {
+    return InstallGameFromImage(*install_image, config.user_directory,
+                                executable_directory);
   }
   if (config.game_root.empty()) {
     config.game_root =
