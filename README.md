@@ -4,6 +4,30 @@
 
 Sonic Colors Recompiled is a project that aims to port the original **Sonic Colors** from the Nintendo Wii to PC. It runs the game on **ModernGekko**, a Dolphin-derived runtime for static recompilations.
 
+## Installation
+
+### Step 1: Dump the game
+
+To install the game you must dump your own copy of Sonic Colors from a Nintendo Wii. You can use the NTSC-U (USA), PAL (Europe) or NTSC-J (Japan) version of the game.
+
+### Step 2: Download the executable
+
+Download the latest release of the Sonic Colors Recompiled executable [here](https://github.com/aleprime2007/ColorsRecomp/releases/latest).
+
+### Step 3: Install the game
+
+Install the dumped file of the game in your PC.
+
+| System | Shell | Command |
+| --- | --- | --- |
+| Windows | Command Prompt (`cmd.exe`) | `C:\path\to\ColorsRecomp\ColorsRecomp.exe --install C:\path\to\game` |
+| Linux | Terminal (`bash`) | `/path/to/ColorsRecomp-x86_64.AppImage --install /path/to/game` |
+
+The game installer extracts the game by default in `%APPDATA%\ColorsRecomp\Game` on Windows and `~/.local/share/ColorsRegomp/Game` on Linux.
+
+**NOTE 1:** .rvz, .iso, .wbfs, .wia, .gcz, .ciso and .nfs are the supported formats.
+
+**NOTE 2:** Once installed the game you can delete the dumped file.
 
 ## Main Features
 
@@ -38,21 +62,6 @@ folder name>/`, so the same `custom_textures` switch controls both.
 Texture names are derived from the game's own hashes, so packs built for other
 games (for example Sonic Generations) do not match Sonic Colors. Use a
 Colors-specific pack, or dump and upscale this game's textures.
-
-Both features can be turned off in `config.ini` under `[Video]`, or with the
-runner flags:
-
-| Config key | Runner flags |
-| --- | --- |
-| `graphics_mods` | `--graphics-mods` / `--no-graphics-mods` |
-| `custom_textures` | `--custom-textures` / `--no-custom-textures` |
-
-The launcher exposes the same settings as checkboxes.
-
-Anti-aliasing is set with `anti_aliasing` under `[Video]` (`None`,
-`MSAAx2/4/8` or `SSAAx2/4/8`, default `None`), the launcher's Anti-aliasing
-dropdown, or `--anti-aliasing <mode>`. `MSAAxN` uses multisampling and
-`SSAAxN` uses supersampling at Nx.
 
 ## Delta-time pacing
 
@@ -131,13 +140,7 @@ built for any of these regions is accepted for the other two.
 
 ### Step 4: Run
 ```
-tools/run_moderngekko.sh
-```
-
-or use the CMake target:
-
-```
-cmake --build build --target run-colors
+build/moderngekko-build/ColorsRecomp
 ```
 
 Press **Alt+Enter** to toggle fullscreen and **Esc** to quit. The launcher's
@@ -146,13 +149,13 @@ game fullscreen directly.
 
 Environment overrides for the runner script:
 
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `MODERNGEKKO_VIDEO` | `Vulkan` | Graphics backend (`OGL`, `Null`, ...) |
-| `MODERNGEKKO_GAME` | `./game` | Extracted game root |
-| `MODERNGEKKO_USER` | `build/ColorsRecomp-user` | ColorsRecomp user directory |
-| `MODERNGEKKO_MODULE` | auto | Explicit `g*_recomp.so` path |
-| `MODERNGEKKO_EXTRA` | empty | Extra runner arguments |
+| Variable | Meaning |
+| --- | --- |
+| `MODERNGEKKO_VIDEO` | Graphics backend (`OGL`, `Null`, ...) |
+| `MODERNGEKKO_GAME` | Extracted game root |
+| `MODERNGEKKO_USER` | ColorsRecomp user directory |
+| `MODERNGEKKO_MODULE` | Explicit `g*_recomp.so` path |
+| `MODERNGEKKO_EXTRA` | Extra runner arguments |
 
 ### Batched dispatch
 
