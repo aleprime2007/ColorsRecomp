@@ -154,12 +154,7 @@ std::string LibrarySuffix() {
 }
 
 bool IsAcceptedDiscId(const std::string &disc_id) {
-#ifdef MODERNGEKKO_REQUIRED_DISC_ID
-  return moderngekko::GameIdsMatch(disc_id, MODERNGEKKO_REQUIRED_DISC_ID);
-#else
-  (void)disc_id;
-  return true;
-#endif
+  return disc_id == "SNCE8P" || disc_id == "SNCP8P" || disc_id == "SNCJ8P";
 }
 
 std::vector<std::string> ModuleGameIdsFor(const std::string &disc_id) {
@@ -218,12 +213,10 @@ bool WriteDefaultGame(const std::filesystem::path &user_directory,
 }
 
 std::string RequiredGameError(const moderngekko::GameMetadata &metadata) {
-#ifdef MODERNGEKKO_REQUIRED_DISC_ID
   if (!IsAcceptedDiscId(metadata.disc_id)) {
-    return "expected disc ID " MODERNGEKKO_REQUIRED_DISC_ID ", found " +
+    return "unsupported game ID: expected SNCE8P, SNCP8P or SNCJ8P, found " +
            metadata.disc_id;
   }
-#endif
 #ifdef MODERNGEKKO_REQUIRED_DOL_SHA256
   if (metadata.dol_sha256 != MODERNGEKKO_REQUIRED_DOL_SHA256)
     return "main DOL does not match the pinned release";
@@ -272,16 +265,14 @@ PrepareInstallDisc(const std::filesystem::path &image,
     return std::nullopt;
   }
   const std::string source_id = source->GetGameID(source->GetGamePartition());
-#ifdef MODERNGEKKO_REQUIRED_DISC_ID
   if (IsAcceptedDiscId(source_id))
     return image;
-#endif
 #if defined(MODERNGEKKO_DISC_PREPARER_FILENAME) && \
     defined(MODERNGEKKO_ACCEPTED_SOURCE_DISC_ID) && \
     defined(MODERNGEKKO_REQUIRED_DISC_ID)
   if (source_id != MODERNGEKKO_ACCEPTED_SOURCE_DISC_ID) {
-    *error = "expected clean " MODERNGEKKO_ACCEPTED_SOURCE_DISC_ID " or patched " MODERNGEKKO_REQUIRED_DISC_ID
-             "; selected " + source_id;
+    *error = "unsupported game ID: expected SNCE8P, SNCP8P or SNCJ8P; found " +
+             source_id;
     return std::nullopt;
   }
   const std::filesystem::path output =
@@ -315,7 +306,8 @@ PrepareInstallDisc(const std::filesystem::path &image,
   }
   return output;
 #else
-  *error = "this disc is not the pinned patched release";
+  *error = "unsupported game ID: expected SNCE8P, SNCP8P or SNCJ8P; found " +
+           source_id;
   return std::nullopt;
 #endif
 }
@@ -355,27 +347,23 @@ int InstallGameFromImage(const std::filesystem::path &image_argument,
     return 1;
   }
   const std::string disc_id = volume->GetGameID(partition);
-  if (disc_id.size() != 6) {
-    std::cerr << "install failed: the selected image has an invalid disc ID\n";
-    return 1;
-  }
-#ifdef MODERNGEKKO_REQUIRED_DISC_ID
   if (!IsAcceptedDiscId(disc_id)) {
-    std::cerr << "install failed: this build requires disc ID "
-              << MODERNGEKKO_REQUIRED_DISC_ID
-              << " (or a configured regional disc ID); selected " << disc_id
-              << '\n';
+    std::cerr << "install failed: unsupported game ID: expected SNCE8P, "
+                 "SNCP8P or SNCJ8P, found "
+              << disc_id << '\n';
     return 1;
   }
-#endif
 
+  std::filesystem::path install_user = user_directory;
+  if (const auto abs = std::filesystem::absolute(user_directory, ec); !ec)
+    install_user = abs;
+  ec.clear();
 #ifdef MODERNGEKKO_PORTABLE_DEFAULT_GAME
-  const std::filesystem::path games_directory = release_directory;
-  const std::filesystem::path output = games_directory / "Game";
+  const std::filesystem::path install_root = release_directory;
 #else
-  const std::filesystem::path games_directory = user_directory / "games";
-  const std::filesystem::path output = games_directory / disc_id;
+  const std::filesystem::path install_root = install_user;
 #endif
+  const std::filesystem::path output = install_root / "Game";
   if (std::filesystem::is_directory(output, ec)) {
     bool changed = false;
     std::string patch_error;
@@ -389,7 +377,7 @@ int InstallGameFromImage(const std::filesystem::path &image_argument,
   const auto existing = moderngekko::InspectGame(output);
   if (existing && RequiredGameError(*existing.metadata).empty()) {
     std::string error;
-    if (!WriteDefaultGame(user_directory, release_directory, output, &error)) {
+    if (!WriteDefaultGame(install_user, release_directory, output, &error)) {
       std::cerr << "install failed: " << error << '\n';
       return 1;
     }
@@ -397,30 +385,7 @@ int InstallGameFromImage(const std::filesystem::path &image_argument,
     return 0;
   }
 
-  // Also accept a manually prepared install already selected by default-game.txt
-  // or the legacy <user-dir>/Game location.
-  std::filesystem::path default_target =
-      ReadDefaultGame(user_directory, release_directory);
-  if (default_target.empty())
-    default_target = DefaultGameRoot(user_directory, release_directory);
-  if (default_target != output) {
-    const auto existing_default = moderngekko::InspectGame(default_target);
-    if (existing_default && existing_default.metadata->disc_id == disc_id &&
-        RequiredGameError(*existing_default.metadata).empty()) {
-      std::string error;
-      if (!WriteDefaultGame(user_directory, release_directory, default_target,
-                            &error)) {
-        std::cerr << "install failed: " << error << '\n';
-        return 1;
-      }
-      std::cout << "Game already installed: " << default_target.string()
-                << '\n';
-      return 0;
-    }
-  }
-
-  const std::filesystem::path staging =
-      games_directory / (disc_id + ".extracting");
+  const std::filesystem::path staging = install_root / "Game.extracting";
   std::filesystem::remove_all(staging, ec);
   ec.clear();
   std::filesystem::create_directories(staging / "files", ec);
@@ -488,7 +453,7 @@ int InstallGameFromImage(const std::filesystem::path &image_argument,
     return 1;
   }
   std::string error;
-  if (!WriteDefaultGame(user_directory, release_directory, output, &error)) {
+  if (!WriteDefaultGame(install_user, release_directory, output, &error)) {
     std::cerr << "install failed: " << error << '\n';
     return 1;
   }
@@ -719,16 +684,11 @@ int RunMain(int argc, char **argv) {
     return 2;
   }
 
-#ifdef MODERNGEKKO_REQUIRED_DISC_ID
   if (!IsAcceptedDiscId(inspected.metadata->disc_id)) {
-    std::cerr << "unsupported disc ID: expected "
-              << MODERNGEKKO_REQUIRED_DISC_ID;
-    if (moderngekko::IsConfiguredDiscId(MODERNGEKKO_REQUIRED_DISC_ID))
-      std::cerr << " (or a configured regional disc ID)";
-    std::cerr << ", got " << inspected.metadata->disc_id << '\n';
+    std::cerr << "unsupported game ID: expected SNCE8P, SNCP8P or SNCJ8P, got "
+              << inspected.metadata->disc_id << '\n';
     return 2;
   }
-#endif
 #ifdef MODERNGEKKO_REQUIRED_DOL_SHA256
   if (inspected.metadata->dol_sha256 != MODERNGEKKO_REQUIRED_DOL_SHA256) {
     std::cerr << "unsupported main DOL: this release requires its pinned game build\n";
