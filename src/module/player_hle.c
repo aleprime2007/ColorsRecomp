@@ -93,6 +93,101 @@ static inline bool ph_load_ptr_field(CPUState* cpu, u32 base, u32 off, u32* out)
   return ph_read32(cpu, base + off, out);
 }
 
+static inline float ph_bits_to_f32(u32 bits)
+{
+  union { u32 u; float f; } v;
+  v.u = bits;
+  return v.f;
+}
+
+static inline u32 ph_f32_to_bits(float value)
+{
+  union { u32 u; float f; } v;
+  v.f = value;
+  return v.u;
+}
+
+static inline bool ph_read_f32(CPUState* cpu, u32 addr, float* out)
+{
+  u32 bits;
+  if (!ph_read32(cpu, addr, &bits))
+    return false;
+  *out = ph_bits_to_f32(bits);
+  return true;
+}
+
+static inline bool ph_write_f32(CPUState* cpu, u32 addr, float value)
+{
+  return ph_write32(cpu, addr, ph_f32_to_bits(value));
+}
+
+// The CStateResultPose state is only active while the result screen is shown.
+// The result screen reuses the gameplay player actor; during that state the
+// movement input vector is constrained to its 2D plane (no depth component).
+static bool g_ph_result_screen_active;
+
+void colors_player_hle_set_result_screen(bool active)
+{
+  g_ph_result_screen_active = active;
+}
+
+bool colors_player_hle_result_screen_active(void)
+{
+  return g_ph_result_screen_active;
+}
+
+static bool ph_result_state_enter(CPUState* cpu)
+{
+  (void)cpu;
+  g_ph_result_screen_active = true;
+  // Let the original CStateResultPose initializer run after noting the state.
+  return false;
+}
+
+static bool ph_result_state_exit(CPUState* cpu)
+{
+  (void)cpu;
+  g_ph_result_screen_active = false;
+  // Let the original destructor run.
+  return false;
+}
+
+static bool ph_player_ctor_clear_result(CPUState* cpu)
+{
+  (void)cpu;
+  // A fresh player object cannot be in a result screen yet.
+  g_ph_result_screen_active = false;
+  return false;
+}
+
+// 0x80052f54: posture += input vector.  During the result screen keep only the
+// two in-plane components of the accumulated movement input so Sonic can move
+// in 2D instead of roaming the result diorama in 3D.
+static bool ph_80052f54(CPUState* cpu)
+{
+  if (!g_ph_result_screen_active)
+    return false;
+  const u32 dst = cpu->gpr[3] + 324u;
+  const u32 src = cpu->gpr[4];
+  if ((dst & 3u) != 0u || (src & 3u) != 0u)
+    return false;
+  for (u32 i = 0; i < 3u; ++i)
+  {
+    float a = 0.0f;
+    float b = 0.0f;
+    if (!ph_read_f32(cpu, dst + i * 4u, &a) ||
+        !ph_read_f32(cpu, src + i * 4u, &b))
+      return false;
+    float result = a + b;
+    if (i == 2u)
+      result = 0.0f;
+    if (!ph_write_f32(cpu, dst + i * 4u, result))
+      return false;
+  }
+  cpu->downcount -= 8;
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Player base flag methods (flags at +0x60).
 // ---------------------------------------------------------------------------
@@ -401,6 +496,11 @@ static bool ph_80032748(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e38u);
 static bool ph_80032754(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e48u); }
 
 const ColorsPlayerHleEntry colors_player_hle_entries[] = {
+  { 0x8003219cu, ph_result_state_enter },
+  { 0x80032a28u, ph_result_state_exit },
+  { 0x80027608u, ph_player_ctor_clear_result },
+  { 0x80045b20u, ph_player_ctor_clear_result },
+  { 0x80052f54u, ph_80052f54 },
   { 0x8002e020u, ph_8002e020 },
   { 0x8002e07cu, ph_8002e07c },
   { 0x8002e0a4u, ph_8002e0a4 },

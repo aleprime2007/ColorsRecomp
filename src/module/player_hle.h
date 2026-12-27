@@ -23,4 +23,10 @@ typedef struct ColorsPlayerHleEntry
 extern const ColorsPlayerHleEntry colors_player_hle_entries[];
 extern const unsigned colors_player_hle_entry_count;
 
+// Result-screen movement handling.  The result screen reuses the live player
+// actor but should only allow 2D movement, so the player HLE records when the
+// CStateResultPose state is active and constrains the movement input vector.
+void colors_player_hle_set_result_screen(bool active);
+bool colors_player_hle_result_screen_active(void);
+
 #endif
