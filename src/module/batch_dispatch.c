@@ -4660,6 +4660,8 @@ static int colors_batched_dispatch(CPUState* ctx, u32 address)
     return 0;
   g_current_cpu = ctx;
   colors_audio_hle_tick(ctx);
+  if (__builtin_expect(colors_render_hle_capturing, 0))
+    colors_render_hle_resume(ctx, address);
   if (!g_batch_enabled)
   {
     colors_hooks_ensure(ctx);

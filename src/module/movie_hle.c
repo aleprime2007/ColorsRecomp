@@ -71,6 +71,7 @@ typedef struct MvSlot
   int vol_db;
   int audio_ch;
   int sync_mode;
+  bool playback_started;
   u64 start_tick;
   u64 next_due_tick;
   u64 paused_accum;
@@ -603,6 +604,7 @@ static void mv_slot_stop(MvSlot* s)
   mv_audio_close(s);
   s->status = 0;
   s->paused = false;
+  s->playback_started = false;
   s->pause_active = false;
   s->frame_ready = false;
   s->frame_id = 0;
@@ -659,7 +661,8 @@ static bool mv_audio_load_packet(MvSlot* s)
         u32 avail = len;
         if (body_pos + avail > sizeof(block))
           avail = (u32)sizeof(block) - body_pos;
-        if (code == 0xC0)
+        const int want_ch = s->audio_ch < 0 ? 0 : (s->audio_ch > 7 ? 7 : s->audio_ch);
+        if (code == (u8)(0xC0 + want_ch))
         {
           // MPEG-1 PES header: optional 0xFF stuffing, optional 2-byte
           // STD buffer, then a 0x0F byte or a 5/10-byte PTS/DTS field.
@@ -852,7 +855,8 @@ void colors_movie_hle_mix_audio(float* mix_l, float* mix_r, unsigned frames)
   {
     MvSlot* s = &g_slots[si];
     MV_LOCK(s);
-    if (s->used && s->status == 2 && !s->paused && !s->audio_eof && s->afile)
+    if (s->used && s->status == 2 && !s->paused && s->playback_started &&
+        !s->audio_eof && s->afile)
     {
       bool active = true;
       if (!s->have_cur)
@@ -1177,8 +1181,28 @@ bool colors_hle_movie_set_audio_ch(CPUState* cpu)
   MvSlot* s = mv_slot_from_handle(cpu->gpr[3]);
   if (s)
   {
+    const int ch = (int)(s32)cpu->gpr[4];
     MV_LOCK(s);
-    s->audio_ch = (int)(s32)cpu->gpr[4];
+    if (s->audio_ch != ch)
+    {
+      s->audio_ch = ch;
+      // The ADX header precedes the first packet of each multiplexed audio
+      // stream, so switching tracks restarts that stream from its header.
+      if (s->afile)
+      {
+        fseek(s->afile, 0, SEEK_SET);
+        s->adx_ready = false;
+        s->audio_eof = false;
+        s->adx_pkt_len = 0;
+        s->adx_pkt_pos = 0;
+        s->adx_pos = 32;
+        s->adx_samples_decoded = 0;
+        s->adx_total_samples = 0;
+        s->have_cur = false;
+        s->have_next = false;
+        s->audio_frac = 0.0;
+      }
+    }
     MV_UNLOCK(s);
   }
   mv_trace("[mv] set_audio_ch h=%08X ch=%d\n", cpu->gpr[3], (int)(s32)cpu->gpr[4]);
@@ -1289,7 +1313,6 @@ bool colors_hle_movie_start_fname(CPUState* cpu)
   if (frame_period_ticks < 1000000ull)
     frame_period_ticks = 1000000ull;
   FILE* afile = fopen(host, "rb");
-  const u64 start_tick = mv_now_ticks(cpu);
   int sw = 0, sh = 0, sdur = 0;
   double sfps = 0.0;
 
@@ -1302,8 +1325,9 @@ bool colors_hle_movie_start_fname(CPUState* cpu)
   s->fps = fps;
   s->duration_ms = duration_ms;
   s->frame_period_ticks = frame_period_ticks;
-  s->start_tick = start_tick;
-  s->next_due_tick = start_tick;
+  s->playback_started = false;
+  s->start_tick = 0;
+  s->next_due_tick = 0;
   s->paused_accum = 0;
   s->pause_active = false;
   s->paused = false;
@@ -1396,21 +1420,28 @@ bool colors_hle_movie_get_time(CPUState* cpu)
   {
     const u64 now = mv_now_ticks(cpu);
     MV_LOCK(s);
-    if (s->status == 2 || s->status == 3)
+    if ((s->status == 2 || s->status == 3) && s->playback_started)
     {
       u64 media = mv_media_ticks(s, now);
       u64 ms = media * 1000ull / (u64)MV_TICKS_PER_SECOND;
       if (ms > s->duration_ms)
         ms = s->duration_ms;
-      mv_guest_write32(cpu, pa, (u32)ms);
-      mv_guest_write32(cpu, pb, s->duration_ms ? s->duration_ms : 1u);
+      // MWSFD reports a rational time: cur/total is playback time in
+      // seconds.  Game events (CEventMessage) divide cur by total and
+      // compare the resulting seconds against the subtitle timeline, so
+      // total must be the unit scale (milliseconds here), not the movie
+      // duration.
+      if (pa)
+        mv_guest_write32(cpu, pa, (u32)ms);
+      if (pb)
+        mv_guest_write32(cpu, pb, 1000u);
     }
     else
     {
       if (pa)
         mv_guest_write32(cpu, pa, 0);
       if (pb)
-        mv_guest_write32(cpu, pb, 0);
+        mv_guest_write32(cpu, pb, 1u);
     }
     MV_UNLOCK(s);
   }
@@ -1419,7 +1450,7 @@ bool colors_hle_movie_get_time(CPUState* cpu)
     if (pa)
       mv_guest_write32(cpu, pa, 0);
     if (pb)
-      mv_guest_write32(cpu, pb, 0);
+      mv_guest_write32(cpu, pb, 1u);
   }
   cpu->downcount -= 16;
   return true;
@@ -1448,6 +1479,19 @@ bool colors_hle_movie_get_frame(CPUState* cpu)
   MvSlot* s = mv_slot_from_handle(cpu->gpr[3]);
   const u32 id_ptr = cpu->gpr[4];
   const u32 info_ptr = cpu->gpr[5];
+  // MWSFD resets the output frame info and reports frame id -1 whenever no
+  // new frame is available; callers rely on those sentinels even on failure.
+  if (id_ptr)
+    mv_guest_write32(cpu, id_ptr, 0xFFFFFFFFu);
+  if (info_ptr)
+  {
+    u8* info = mv_ptr(cpu, info_ptr, 168u);
+    if (info)
+    {
+      memset(info, 0, 168u);
+      info[4] = 0xFF; info[5] = 0xFF; info[6] = 0xFF; info[7] = 0xFF;
+    }
+  }
   u32 ret = 0;
   if (s)
   {
@@ -1455,8 +1499,8 @@ bool colors_hle_movie_get_frame(CPUState* cpu)
     MV_LOCK(s);
     if (s->status == 2 && !s->paused && s->plm)
     {
-      const u64 now = mv_now_ticks(cpu);
-      if (now >= s->next_due_tick)
+      u64 now = mv_now_ticks(cpu);
+      if (!s->playback_started || now >= s->next_due_tick)
       {
         bool have = false;
         if (!s->vid_started)
@@ -1525,6 +1569,18 @@ bool colors_hle_movie_get_frame(CPUState* cpu)
               info[18] = (u8)(fh >> 8);
               info[19] = (u8)fh;
             }
+          }
+          if (!s->playback_started)
+          {
+            // Start the movie clock at the moment the first frame is
+            // actually ready.  Waiting for the decoder here keeps startup
+            // decoding out of the gap between audio and video.
+            now = mv_now_ticks(cpu);
+            s->start_tick = now;
+            s->next_due_tick = now;
+            s->paused_accum = 0;
+            s->pause_active = false;
+            s->playback_started = true;
           }
           s->next_due_tick += s->frame_period_ticks;
           if (s->next_due_tick <= now)

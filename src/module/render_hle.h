@@ -32,6 +32,7 @@ void colors_render_hle_sync(CPUState* ctx);
 void colors_render_hle_note_write(CPUState* ctx, u32 addr, u32 len);
 void colors_render_hle_note_ptr(CPUState* ctx, const u8* p, u32 len);
 void colors_render_hle_batch_end(CPUState* ctx);
+void colors_render_hle_resume(CPUState* ctx, u32 address);
 
 
 // GX staging hooks (batch_dispatch.c): capture guest GX output while a draw

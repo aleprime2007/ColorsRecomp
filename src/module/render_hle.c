@@ -253,6 +253,8 @@ static bool colors_render_hash_inputs(CPUState* ctx, u64* out)
     h = colors_render_hash_word(h, args[i]);
   h = colors_render_hash_word(h, ctx->gpr[10]);
   h = colors_render_hash_word(h, ctx->gpr[1]);
+  h = colors_render_hash_word(h, ctx->gpr[2]);
+  h = colors_render_hash_word(h, ctx->gpr[13]);
 
   const u32 mat_ptr = colors_render_guest_read32(ctx, ctx->gpr[3]);
   const u32 shp_ptr = colors_render_guest_read32(ctx, ctx->gpr[4]);
@@ -469,6 +471,7 @@ static u64 s_misses;
 static u64 s_discarded;
 static u64 s_replay_fallbacks;
 static u32 s_record_byte_cap;
+static int s_record_cap_hit;
 static u64 s_pending_key;
 static u32 s_pending_lr;
 static u32 s_pending_sp;
@@ -532,6 +535,7 @@ static void colors_render_cache_reset(void)
   s_record_count = 0;
   s_total_gx_bytes = 0;
   s_total_record_bytes = 0;
+  s_record_cap_hit = 0;
 }
 
 static bool colors_render_cache_rehash(void)
@@ -636,6 +640,9 @@ typedef struct
   u32 ret;
   s64 charge;
   s64 dc_last;
+  u32 resume_pc;
+  u32 resume_sp;
+  int resume_pending;
 } ColorsRenderCapture;
 
 static ColorsRenderCapture s_cap;
@@ -878,12 +885,27 @@ int colors_render_hle_try_call(CPUState* ctx, u32 address)
   ColorsRenderRecord* rec = colors_render_lookup(key);
   if (!rec || rec->poison)
   {
+    ++s_misses;
+    if (s_record_cap_hit)
+      return 0;
     s_pending_key = key;
     s_pending_lr = ctx->lr;
     s_pending_sp = ctx->gpr[1];
     s_pending_valid = 1;
-    ++s_misses;
     return 0;
+  }
+  // Validate every destination before changing guest memory.  A failed replay
+  // must not leave the draw half-applied before falling back to the guest.
+  for (u32 i = 0; i < rec->write_count; ++i)
+  {
+    const ColorsRenderWrite* w = &rec->writes[i];
+    const bool in_ram = w->off <= ctx->ram_size &&
+                        (u32)w->len <= ctx->ram_size - w->off;
+    if (!in_ram && !colors_render_phys_ptr(ctx, w->off, w->len))
+    {
+      ++s_replay_fallbacks;
+      return 0;
+    }
   }
   for (u32 i = 0; i < rec->write_count; ++i)
   {
@@ -904,7 +926,8 @@ int colors_render_hle_try_call(CPUState* ctx, u32 address)
 
 void colors_render_hle_guest_begin(CPUState* ctx, u32 address)
 {
-  if (s_enabled <= 0 || address != COLORS_RENDER_ENTRY || s_cap.active)
+  if (s_enabled <= 0 || s_record_cap_hit != 0 ||
+      address != COLORS_RENDER_ENTRY || s_cap.active)
     return;
   if (s_cap.gx_len != 0u || s_cap.write_count != 0u)
   {
@@ -984,6 +1007,11 @@ static void colors_render_finalize(CPUState* ctx)
       s_total_record_bytes + record_bytes > s_record_byte_cap)
   {
     ++s_discarded;
+    // The cache is full.  Stop capturing new keys instead of recording and
+    // throwing away every subsequent draw: the latter made scene changes
+    // progressively slower and allocated/freed a record per draw forever.
+    // Existing records stay live for replay hits.
+    s_record_cap_hit = 1;
     s_cap.gx_len = 0;
     s_cap.write_count = 0;
     return;
@@ -1066,10 +1094,10 @@ void colors_render_hle_guest_end(CPUState* ctx, u32 address, bool completed)
   if (s_cap.deferred)
     return;
   if (!completed && !s_cap.abort && ctx->exception == 0u &&
-      !g_batch_slow && ctx->pc == (s_cap.ret & ~3u))
+      ctx->pc == (s_cap.ret & ~3u))
     completed = true;
   if (!completed && !s_cap.abort && ctx->exception == 0u &&
-      !g_batch_slow && ctx->pc != (s_cap.ret & ~3u))
+      ctx->pc != (s_cap.ret & ~3u))
   {
     // The recompiled routine yielded to the batch dispatcher mid-call (for
     // example an indirect call or HLE fallback returned to dispatch).  Leave
@@ -1081,8 +1109,7 @@ void colors_render_hle_guest_end(CPUState* ctx, u32 address, bool completed)
     return;
   }
   s_cap.charge = s_cap.dc_before - ctx->downcount;
-  const bool poison = (!completed || ctx->exception != 0u || g_batch_slow) &&
-                      !s_cap.abort;
+  const bool poison = (!completed || ctx->exception != 0u) && !s_cap.abort;
   colors_render_stop_capture();
   if (!completed)
     s_cap.abort = 1;
@@ -1097,7 +1124,7 @@ void colors_render_hle_poll(CPUState* ctx)
     return;
   s_cap.charge += s_cap.dc_last - ctx->downcount;
   s_cap.dc_last = ctx->downcount;
-  if (ctx->exception || g_batch_slow)
+  if (ctx->exception)
   {
     colors_render_poison_key(s_cap.key);
     colors_render_stop_capture();
@@ -1110,7 +1137,12 @@ void colors_render_hle_poll(CPUState* ctx)
   {
     colors_render_stop_capture();
     colors_render_finalize(ctx);
+    return;
   }
+  // g_batch_slow only asks the dispatcher to return to the chassis at the
+  // end of this block; it does not invalidate the capture.  Keep the journal
+  // and GX capture live across the batch split and let batch_end/resume verify
+  // that the next slice really continues this draw in the same context.
 }
 
 void colors_render_hle_sync(CPUState* ctx)
@@ -1121,11 +1153,49 @@ void colors_render_hle_sync(CPUState* ctx)
 
 void colors_render_hle_batch_end(CPUState* ctx)
 {
-  (void)ctx;
-  // A deferred capture can legitimately span multiple batch slices when the
-  // recompiled routine yielded or the batch cycle budget expired.  Keep the
-  // journal/GX hooks live; colors_render_hle_sync re-bases the charge at the
-  // next batch entry and poll finalizes on return to the original caller.
+  if (!s_cap.active)
+    return;
+  if (ctx->exception)
+  {
+    colors_render_poison_key(s_cap.key);
+    colors_render_stop_capture();
+    ++s_discarded;
+    s_cap.gx_len = 0;
+    s_cap.write_count = 0;
+    return;
+  }
+  if (!s_cap.deferred)
+  {
+    colors_render_poison_key(s_cap.key);
+    colors_render_stop_capture();
+    ++s_discarded;
+    s_cap.gx_len = 0;
+    s_cap.write_count = 0;
+    return;
+  }
+  // A capture may legitimately span several batch slices (the budget expires
+  // while the recompiled draw routine is still running).  Remember the exact
+  // guest continuation; if the chassis injects an interrupt, switches threads
+  // or otherwise redirects execution before the next slice, the capture is
+  // discarded so unrelated writes/GX commands are never baked into a record.
+  s_cap.resume_pc = ctx->pc;
+  s_cap.resume_sp = ctx->gpr[1];
+  s_cap.resume_pending = 1;
+}
+
+void colors_render_hle_resume(CPUState* ctx, u32 address)
+{
+  if (!s_cap.active || !s_cap.resume_pending)
+    return;
+  s_cap.resume_pending = 0;
+  if (address == s_cap.resume_pc && ctx->gpr[1] == s_cap.resume_sp &&
+      ctx->exception == 0u)
+    return;
+  colors_render_poison_key(s_cap.key);
+  colors_render_stop_capture();
+  ++s_discarded;
+  s_cap.gx_len = 0;
+  s_cap.write_count = 0;
 }
 
 int colors_render_hle_dispatch_enter(CPUState* ctx, u32 address)

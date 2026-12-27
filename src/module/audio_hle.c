@@ -837,11 +837,14 @@ typedef struct
 typedef struct
 {
   char name[AH_AISAC_NAME_MAX];
-  float value;
 } AhAisacControl;
 
 static AhAisacControl g_aisac_controls[AH_MAX_AISAC_CONTROLS];
 static u32 g_aisac_control_count;
+// CRI Audio AISAC control values are per-player.  Keeping them global made a
+// control left behind on one player (for example the BGM boost switch) leak
+// into unrelated players or into the next stage's music.
+static float g_aisac_values[AH_MAX_PLAYERS][AH_MAX_AISAC_CONTROLS];
 
 static int ah_aisac_control_slot(const char* name)
 {
@@ -856,20 +859,29 @@ static int ah_aisac_control_slot(const char* name)
     return -1;
   AhAisacControl* c = &g_aisac_controls[g_aisac_control_count];
   snprintf(c->name, sizeof(c->name), "%s", name);
-  c->value = 0.0f;
   return (int)g_aisac_control_count++;
 }
 
-static void ah_aisac_control_set(const char* name, float value)
+static void ah_aisac_control_set(u32 player_idx, const char* name, float value)
 {
+  if (player_idx >= AH_MAX_PLAYERS)
+    return;
   const int slot = ah_aisac_control_slot(name);
   if (slot >= 0)
-    g_aisac_controls[slot].value = value;
+    g_aisac_values[player_idx][slot] = value;
 }
 
-static float ah_aisac_control_get(u8 slot)
+static void ah_aisac_control_clear(u32 player_idx)
 {
-  return slot < g_aisac_control_count ? g_aisac_controls[slot].value : 0.0f;
+  if (player_idx < AH_MAX_PLAYERS)
+    memset(g_aisac_values[player_idx], 0, sizeof(g_aisac_values[player_idx]));
+}
+
+static float ah_aisac_control_get(u32 player_idx, u8 slot)
+{
+  if (player_idx >= AH_MAX_PLAYERS || slot >= g_aisac_control_count)
+    return 0.0f;
+  return g_aisac_values[player_idx][slot];
 }
 
 static bool ah_csb_read_aisac_curve(AhCachedCsb* csb, const char* control_name,
@@ -970,6 +982,7 @@ typedef struct
 {
   AhLeafKind kind;
   float gain;
+  float pitch_scale;
   u32 delay_frames;
   u16 env_dly_ms;
   u16 env_atk_ms;
@@ -1171,9 +1184,9 @@ static u32 ah_voice_group_limit(const AhCachedCsb* csb, const char* group)
   return 0;
 }
 
-static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gain, u32 delay_ms,
-                             int depth, AhCuePlan* plan, const AhAisacCurve* inherited,
-                             u8 ninherited)
+static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gain,
+                             float pitch_cents, u32 delay_ms, int depth, AhCuePlan* plan,
+                             const AhAisacCurve* inherited, u8 ninherited)
 {
   if (!csb || !synth_name || depth > 8 || plan->nleaves >= AH_MAX_PLAN_LEAVES)
     return false;
@@ -1185,6 +1198,7 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
   const int ccmplx = ah_utf_col(t, "cmplxtype");
   const int clnk = ah_utf_col(t, "lnkname");
   const int cvol = ah_utf_col(t, "volume");
+  const int cpitch = ah_utf_col(t, "pitch");
   const int cdly = ah_utf_col(t, "dlytim");
   const int cprob = ah_utf_col(t, "probability");
   const int cisset = ah_utf_col(t, "issetname");
@@ -1197,12 +1211,14 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
   const s32 syntype = ah_utf_get_i32(t, row, ctype, 0);
   const s32 cmplx = ah_utf_get_i32(t, row, ccmplx, 0);
   const s32 vol = ah_utf_get_i32(t, row, cvol, 1000);
+  const s32 pitch = cpitch >= 0 ? ah_utf_get_i32(t, row, cpitch, 0) : 0;
   const s32 dly = ah_utf_get_i32(t, row, cdly, 0);
   (void)cprob;
   char lnk[1024];
   if (clnk < 0 || !ah_utf_get_string(t, row, clnk, lnk, sizeof(lnk)))
     return false;
   const float local_gain = gain * ((float)(vol > 0 ? vol : 0) / 1000.0f);
+  const float local_pitch = pitch_cents + (float)pitch;
   const u32 total_delay_ms = delay_ms + (u32)(dly > 0 ? dly : 0);
 
   AhAisacCurve active[AH_MAX_LEAF_AISACS];
@@ -1245,6 +1261,10 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
     AhLeafDef leaf;
     memset(&leaf, 0, sizeof(leaf));
     leaf.gain = local_gain;
+    leaf.pitch_scale =
+        (local_pitch > -2400.0f && local_pitch < 2400.0f)
+            ? powf(2.0f, local_pitch / 1200.0f)
+            : 1.0f;
     leaf.delay_frames = total_delay_ms * (AH_OUT_RATE / 1000);
     const s32 eg_dly = ceg_dly >= 0 ? ah_utf_get_i32(t, row, ceg_dly, 0) : 0;
     const s32 eg_atk = ceg_atk >= 0 ? ah_utf_get_i32(t, row, ceg_atk, 0) : 0;
@@ -1352,8 +1372,8 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
       bool any = false;
       for (int i = 0; i < nchild; ++i)
       {
-        if (ah_resolve_synth(csb, children[i], local_gain, total_delay_ms, depth + 1, plan,
-                             active, nactive))
+        if (ah_resolve_synth(csb, children[i], local_gain, local_pitch, total_delay_ms,
+                             depth + 1, plan, active, nactive))
           any = true;
       }
       return any;
@@ -1367,8 +1387,8 @@ static bool ah_resolve_synth(AhCachedCsb* csb, const char* synth_name, float gai
     for (int k = 0; k < nchild; ++k)
     {
       const int idx = (start + k) % nchild;
-      if (ah_resolve_synth(csb, children[idx], local_gain, total_delay_ms, depth + 1, plan,
-                           active, nactive))
+      if (ah_resolve_synth(csb, children[idx], local_gain, local_pitch, total_delay_ms,
+                           depth + 1, plan, active, nactive))
         return true;
     }
     return false;
@@ -1392,7 +1412,7 @@ static bool ah_build_plan_for_csb(AhCachedCsb* csb, u32 cue_id, AhCuePlan* plan)
     ah_utf_get_string(ct, crow, cname, plan->cue_name, sizeof(plan->cue_name));
   const u32 flags = cflags >= 0 ? (u32)ah_utf_get_i32(ct, crow, cflags, 0) : 0u;
   plan->cue_id = cue_id;
-  ah_resolve_synth(csb, synth_name, 1.0f, 0, 0, plan, NULL, 0);
+  ah_resolve_synth(csb, synth_name, 1.0f, 0.0f, 0, 0, plan, NULL, 0);
   // Cue flag bit 0 is the loop switch.  Some non-looping cues still carry
   // loop points on their child waveforms (e.g. one-shot gate/catapult/engine
   // effects); those must play through once and end instead of looping until
@@ -1512,39 +1532,50 @@ static bool ah_find_csb_path_for_cue(u32 cue_id, char* out_path, size_t cap)
   }
 
   // Scan the archive's CSB entries; prefer English voice sheets over the
-  // Japanese alternates when both exist.
+  // Japanese alternates when both exist.  The archive lists some entries more
+  // than once, so collapse duplicates and parse each sheet through the normal
+  // cache.  Re-reading and re-decompressing every CSB on each new cue caused
+  // large audio hitches when a stage introduced a new sound bank.
   char* list = (char*)malloc(262144);
   if (!list)
     return false;
   const u32 count = colors_cpk_hle_list_files(".csb", list, 262144);
+  const char* unique[512];
+  u32 nuniq = 0;
+  const char* p = list;
+  for (u32 i = 0; i < count && *p; ++i)
+  {
+    const char* end = p + strlen(p);
+    bool dup = false;
+    for (u32 k = 0; k < nuniq; ++k)
+    {
+      if (strcmp(unique[k], p) == 0)
+      {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup && nuniq < (u32)(sizeof(unique) / sizeof(unique[0])))
+      unique[nuniq++] = p;
+    p = end + 1;
+  }
   bool found = false;
   for (int pass = 0; pass < 2 && !found; ++pass)
   {
-    const char* p = list;
-    for (u32 i = 0; i < count && *p; ++i)
+    for (u32 i = 0; i < nuniq; ++i)
     {
-      const char* end = p + strlen(p);
-      const bool is_jp = ah_path_is_jp_variant(p);
+      const char* path = unique[i];
+      const bool is_jp = ah_path_is_jp_variant(path);
       if ((pass == 0 && is_jp) || (pass == 1 && !is_jp))
-      {
-        p = end + 1;
         continue;
-      }
-      u8* raw = NULL;
-      u32 raw_len = 0;
-      if (colors_cpk_hle_read_file(p, &raw, &raw_len) && raw && raw_len)
+      AhCachedCsb* csb = ah_get_csb(path);
+      if (csb && ah_find_cue_row(csb, cue_id, NULL))
       {
-        if (ah_csb_has_cue_raw(raw, raw_len, cue_id))
-        {
-          snprintf(out_path, cap, "%s", p);
-          ah_cue_path_cache_add(cue_id, p);
-          found = true;
-        }
-        free(raw);
-      }
-      p = end + 1;
-      if (found)
+        snprintf(out_path, cap, "%s", csb->path);
+        ah_cue_path_cache_add(cue_id, csb->path);
+        found = true;
         break;
+      }
     }
   }
   free(list);
@@ -1912,6 +1943,8 @@ static bool ah_voice_init(AhVoice* v, u32 player_idx, const AhLeafDef* leaf)
   }
   if (!(v->step > 0.0))
     v->step = 1.0;
+  if (leaf->pitch_scale > 0.0f && isfinite(leaf->pitch_scale))
+    v->step *= (double)leaf->pitch_scale;
   return true;
 }
 
@@ -1969,13 +2002,13 @@ static float ah_aisac_eval(const AhAisacCurve* c, float value)
   return gain;
 }
 
-static float ah_leaf_aisac_gain(const AhLeafDef* leaf)
+static float ah_leaf_aisac_gain(const AhLeafDef* leaf, u32 player_idx)
 {
   float g = 1.0f;
   for (u8 i = 0; i < leaf->naisac && i < AH_MAX_LEAF_AISACS; ++i)
   {
     const AhAisacCurve* c = &leaf->aisac[i];
-    g *= ah_aisac_eval(c, ah_aisac_control_get(c->control_slot));
+    g *= ah_aisac_eval(c, ah_aisac_control_get(player_idx, c->control_slot));
   }
   return g;
 }
@@ -2011,7 +2044,8 @@ static float ah_envelope_gain(const AhLeafDef* leaf, u32 frame)
 static void ah_voice_mix_block(AhVoice* v, float master_gain, float* mix_l,
                                float* mix_r, u32 frames)
 {
-  const float voice_gain = v->leaf.gain * master_gain * ah_leaf_aisac_gain(&v->leaf);
+  const float voice_gain =
+      v->leaf.gain * master_gain * ah_leaf_aisac_gain(&v->leaf, v->player_idx);
   const u32 env_total =
       ((u32)v->leaf.env_dly_ms + v->leaf.env_atk_ms + v->leaf.env_hld_ms +
        v->leaf.env_dcy_ms) *
@@ -2146,6 +2180,7 @@ static AhPlayer* ah_find_player(u32 primary, bool create)
       g_players[i].primary = primary;
       g_players[i].volume = 1.0f;
       g_players[i].status = 0;
+      ah_aisac_control_clear(i);
       return &g_players[i];
     }
   }
@@ -2162,7 +2197,8 @@ static void ah_player_stop_voices_ex(AhPlayer* p, bool use_release)
     if (!v->active || v->player_idx >= AH_MAX_PLAYERS ||
         &g_players[v->player_idx] != p)
       continue;
-    if (use_release && v->leaf.release_ms > 0 && v->fade_left == 0)
+    if (use_release && v->delay_frames == 0 && v->leaf.release_ms > 0 &&
+        v->fade_left == 0)
     {
       u32 frames = (u32)v->leaf.release_ms * (AH_OUT_RATE / 1000u);
       if (frames == 0u)
@@ -2762,14 +2798,10 @@ bool colors_audio_hle_handle(CPUState* cpu, u32 address)
     return false;
 
   AH_LOCK();
-  AhPlayer* p = NULL;
-  if (m->method != AH_M_SET_AISAC)
-  {
-    u32 primary = cpu->gpr[3];
-    if (m->thunk && primary >= 0x7FCu)
-      primary -= 0x7FCu;
-    p = ah_find_player(primary, true);
-  }
+  u32 primary = cpu->gpr[3];
+  if (m->thunk && primary >= 0x7FCu)
+    primary -= 0x7FCu;
+  AhPlayer* p = ah_find_player(primary, true);
   u32 ret = 0;
   switch (m->method)
   {
@@ -2794,6 +2826,7 @@ bool colors_audio_hle_handle(CPUState* cpu, u32 address)
         p->plan = plan;
         p->status = 0;
         p->paused = false;
+        ah_aisac_control_clear((u32)(p - g_players));
         ah_set_guest_error(cpu, err_ptr, 0);
       }
       else
@@ -2828,6 +2861,7 @@ bool colors_audio_hle_handle(CPUState* cpu, u32 address)
       p->flags = 0;
       p->paused = false;
       p->status = 0;
+      ah_aisac_control_clear((u32)(p - g_players));
     }
     break;
   }
@@ -2871,7 +2905,7 @@ bool colors_audio_hle_handle(CPUState* cpu, u32 address)
             loop_order = g_voices[v].start_order;
         }
       }
-      ah_player_stop_voices(p);
+      ah_player_stop_voices_ex(p, true);
       p->status = 0;
       p->paused = false;
       if (cue_id == AH_CUE_SN_BOOST_LOOP)
@@ -2937,13 +2971,13 @@ bool colors_audio_hle_handle(CPUState* cpu, u32 address)
     const u32 err_ptr = cpu->gpr[5];
     ah_set_guest_error(cpu, err_ptr, 0);
     char name[AH_AISAC_NAME_MAX];
-    if (ah_guest_read_string(cpu, name_ptr, name, sizeof(name)) && name[0])
+    if (p && ah_guest_read_string(cpu, name_ptr, name, sizeof(name)) && name[0])
     {
       float v = (float)cpu->fpr[1];
       if (!isfinite(v))
         v = 0.0f;
-      ah_aisac_control_set(name, v);
-      ah_trace("[ah] aisac '%s' = %g\n", name, (double)v);
+      ah_aisac_control_set((u32)(p - g_players), name, v);
+      ah_trace("[ah] aisac p=%08X '%s' = %g\n", primary, name, (double)v);
     }
     break;
   }

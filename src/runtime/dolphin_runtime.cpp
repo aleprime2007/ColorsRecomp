@@ -1006,6 +1006,12 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
     impl->ui_initialized = true;
   }
   Config::SetBase(Config::MAIN_FULLSCREEN, impl->config.fullscreen);
+  // DolphinNoGUI's fullscreen modes (including the Win32 WS_POPUP window) are
+  // borderless windowed modes, never VK_EXT_full_screen_exclusive. Tell the
+  // video backend so it does not create an application-controlled exclusive
+  // swapchain that is never acquired (which presents a blank/white window on
+  // some Windows Vulkan drivers).
+  Config::SetBase(Config::GFX_BORDERLESS_FULLSCREEN, true);
   Config::SetBase(Config::GFX_VSYNC, impl->config.vsync);
   if (impl->config.graphics.widescreen_hack) {
     Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::Stretch);
@@ -1082,6 +1088,9 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
           [state = &impl->gamepad_state] { ApplyAutomaticGamepadMappings(*state); });
   EnsureAutomationDirectories(impl->config.automation.directory);
   if (!impl->config.automation.directory.empty()) {
+    // Automated runs may not own the desktop focus; the pad override should
+    // still reach the emulated console.
+    Config::SetBase(Config::MAIN_INPUT_BACKGROUND_INPUT, true);
     for (int port = 0; port < 4; ++port)
     {
       ciface::Touch::RegisterGameCubeInputOverrider(port);
