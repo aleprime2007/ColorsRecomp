@@ -2,7 +2,7 @@
 
 ---
 
-Colors Recompiled is a project that aims to port the original **Sonic Colors** from the Nintendo Wii to PC. It runs the game on **ModernGekko**, a Dolphin-derived runtime for static recompilations.
+Colors Recompiled is a project that aims to port the original **Sonic Colors** from the Nintendo Wii to PC. It runs the game on [ModernGekko](https://github.com/ExpansionPak/ModernGekko), a Dolphin-derived runtime for static recompilations.
 
 ## Installation
 
@@ -23,11 +23,11 @@ Install the dumped file of the game in your PC.
 | Windows | Command Prompt (`cmd.exe`) | `C:\path\to\ColorsRecomp\ColorsRecomp.exe --install C:\path\to\game` |
 | Linux | Terminal (`bash`) | `/path/to/ColorsRecomp-x86_64.AppImage --install /path/to/game` |
 
-The game installer extracts the game by default in `%APPDATA%\ColorsRecomp\Game` on Windows and `~/.local/share/ColorsRegomp/Game` on Linux.
+The game installer extracts the game by default in `%APPDATA%\ColorsRecomp\Game` on Windows and `~/.local/share/ColorsRecomp/Game` on Linux.
 
 **NOTE 1:** .rvz, .iso, .wbfs, .wia, .gcz, .ciso and .nfs are the supported formats.
 
-**NOTE 2:** Once installed the game you can delete the dumped file.
+**NOTE 2:** Once installed the game you can delete the dumped game file.
 
 ## Main Features
 
@@ -37,10 +37,10 @@ The game installer extracts the game by default in `%APPDATA%\ColorsRecomp\Game`
 - **Widescreen Support (Extremely Experimental)**
 - **Graphics Mods and Custom Texture Loading**
 - **Dynamic Input Textures (controller button prompts)**
-- **Anti-Aliasing (MSAA and supersampled AA)**
+- **Anti-Aliasing (MSAA and SSAA)**
 
 
-## Graphics Mods, Textures and Input Prompts
+### Graphics Mods, Textures and Input Prompts
 
 Graphics mods, custom textures and dynamic input textures are enabled by
 default. Everything lives in the user directory (`%APPDATA%\ColorsRecomp` on
@@ -63,7 +63,7 @@ Texture names are derived from the game's own hashes, so packs built for other
 games (for example Sonic Generations) do not match Sonic Colors. Use a
 Colors-specific pack, or dump and upscale this game's textures.
 
-## Delta-time pacing
+### Delta-time pacing
 
 With the 60 FPS patch enabled, the runtime measures the real VI field interval
 and feeds it back into the game's step-length divisor (`0x808F2D90`). At 60 FPS
