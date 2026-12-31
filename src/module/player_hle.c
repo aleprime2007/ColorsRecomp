@@ -182,30 +182,36 @@ static inline bool ph_write_f32(CPUState* cpu, u32 addr, float value)
 }
 
 // The result diorama is oriented differently per stage, so the world-space
-// depth axis is not always Z.  The result-screen player stands in profile
-// along the screen-horizontal axis, which is the actor's local +Z facing
-// direction in world space.  Project the horizontal movement vector onto that
-// facing axis to keep screen left/right movement and drop the forward/back
-// component into the diorama.
+// depth axis is not always Z.  The result-screen camera defines screen-horizontal
+// (left/right on screen) as its right vector in the XZ plane.  Project the
+// movement input onto that axis to keep screen left/right movement and drop the
+// forward/back component into the diorama.
+//
+// Camera chain: actor +0x54 -> owner, owner +0x88 -> camera object,
+// camera +0x50 -> orientation quaternion (x,y,z,w).
 static bool ph_result_forward_xz(CPUState* cpu, u32 actor, float* fx, float* fz)
 {
   u32 owner = 0;
   if (!ph_read32(cpu, actor + 0x54u, &owner) || owner == 0u)
     return false;
-  float x, y, z, w;
-  if (!ph_read_f32(cpu, owner + 0x50u, &x) ||
-      !ph_read_f32(cpu, owner + 0x54u, &y) ||
-      !ph_read_f32(cpu, owner + 0x58u, &z) ||
-      !ph_read_f32(cpu, owner + 0x5cu, &w))
+  u32 camera = 0;
+  if (!ph_read32(cpu, owner + 0x88u, &camera) || camera == 0u)
     return false;
-  // Rotate local +Z by the owner's orientation quaternion (x,y,z,w).
+  float x, y, z, w;
+  if (!ph_read_f32(cpu, camera + 0x50u, &x) ||
+      !ph_read_f32(cpu, camera + 0x54u, &y) ||
+      !ph_read_f32(cpu, camera + 0x58u, &z) ||
+      !ph_read_f32(cpu, camera + 0x5cu, &w))
+    return false;
+  // Camera forward = rotate local +Z by camera orientation quaternion.
   const float fwd_x = 2.0f * (x * z + w * y);
   const float fwd_z = 1.0f - 2.0f * (x * x + y * y);
   const float len = sqrtf(fwd_x * fwd_x + fwd_z * fwd_z);
   if (!(len > 1e-4f))
     return false;
-  *fx = fwd_x / len;
-  *fz = fwd_z / len;
+  // Screen-horizontal = camera right = forward x up (in XZ plane: (-fwd_z, fwd_x)).
+  *fx = -fwd_z / len;
+  *fz = fwd_x / len;
   return true;
 }
 
