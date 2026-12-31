@@ -25,8 +25,9 @@ extern const unsigned colors_player_hle_entry_count;
 
 // Result-screen movement handling.  The result screen spawns its own player
 // actor but should only allow 2D movement, so the player HLE records the
-// stage-goal/result-actor lifecycle and constrains movement input to the 2D
-// plane.
+// stage-goal/result-actor lifecycle and projects movement input onto the
+// actor's screen-horizontal facing axis, regardless of the diorama's world
+// orientation.
 void colors_player_hle_set_result_screen(bool active);
 bool colors_player_hle_result_screen_active(void);
 

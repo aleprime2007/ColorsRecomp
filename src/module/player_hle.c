@@ -4,6 +4,7 @@
 #include "hle_support.h"
 
 #include <string.h>
+#include <math.h>
 
 static inline u32 ph_be32(const u8* p)
 {
@@ -152,11 +153,67 @@ static bool ph_track_player_ctor(CPUState* cpu)
   return false;
 }
 
-// 0x80052f54: posture += input vector.  During the result screen keep only the
-// two in-plane components of the movement input so Sonic can move left/right
-// and jump in 2D instead of roaming the result diorama in 3D.  Clear the depth
-// component of the temporary source vector and let the original paired-single
-// vector add run, preserving its FPU state exactly.
+static inline float ph_bits_to_f32(u32 bits)
+{
+  union { u32 u; float f; } v;
+  v.u = bits;
+  return v.f;
+}
+
+static inline u32 ph_f32_to_bits(float value)
+{
+  union { u32 u; float f; } v;
+  v.f = value;
+  return v.u;
+}
+
+static inline bool ph_read_f32(CPUState* cpu, u32 addr, float* out)
+{
+  u32 bits;
+  if (!ph_read32(cpu, addr, &bits))
+    return false;
+  *out = ph_bits_to_f32(bits);
+  return true;
+}
+
+static inline bool ph_write_f32(CPUState* cpu, u32 addr, float value)
+{
+  return ph_write32(cpu, addr, ph_f32_to_bits(value));
+}
+
+// The result diorama is oriented differently per stage, so the world-space
+// depth axis is not always Z.  The result-screen player stands in profile
+// along the screen-horizontal axis, which is the actor's local +Z facing
+// direction in world space.  Project the horizontal movement vector onto that
+// facing axis to keep screen left/right movement and drop the forward/back
+// component into the diorama.
+static bool ph_result_forward_xz(CPUState* cpu, u32 actor, float* fx, float* fz)
+{
+  u32 owner = 0;
+  if (!ph_read32(cpu, actor + 0x54u, &owner) || owner == 0u)
+    return false;
+  float x, y, z, w;
+  if (!ph_read_f32(cpu, owner + 0x50u, &x) ||
+      !ph_read_f32(cpu, owner + 0x54u, &y) ||
+      !ph_read_f32(cpu, owner + 0x58u, &z) ||
+      !ph_read_f32(cpu, owner + 0x5cu, &w))
+    return false;
+  // Rotate local +Z by the owner's orientation quaternion (x,y,z,w).
+  const float fwd_x = 2.0f * (x * z + w * y);
+  const float fwd_z = 1.0f - 2.0f * (x * x + y * y);
+  const float len = sqrtf(fwd_x * fwd_x + fwd_z * fwd_z);
+  if (!(len > 1e-4f))
+    return false;
+  *fx = fwd_x / len;
+  *fz = fwd_z / len;
+  return true;
+}
+
+// 0x80052f54: posture += input vector.  During the result screen keep only
+// screen-horizontal movement so Sonic can move left/right and jump in 2D
+// instead of roaming the result diorama in 3D.  Modify the temporary source
+// vector in place and let the original paired-single vector add run, preserving
+// its FPU state exactly.
 static bool ph_80052f54(CPUState* cpu)
 {
   if (!g_ph_result_screen_active)
@@ -164,7 +221,27 @@ static bool ph_80052f54(CPUState* cpu)
   const u32 src = cpu->gpr[4];
   if ((src & 3u) != 0u)
     return false;
-  ph_write32(cpu, src + 8u, 0u);
+  float fx, fz;
+  if (!ph_result_forward_xz(cpu, cpu->gpr[3], &fx, &fz))
+  {
+    // Fallback for an unreadable orientation: keep the original fixed plane.
+    ph_write32(cpu, src + 8u, 0u);
+    return false;
+  }
+  float vx, vz;
+  if (!ph_read_f32(cpu, src, &vx) || !ph_read_f32(cpu, src + 8u, &vz))
+    return false;
+  const float along = vx * fx + vz * fz;
+  float out_x = along * fx;
+  float out_z = along * fz;
+  // Avoid leaving tiny quaternion-rounding residuals on the blocked axis;
+  // the result controls treat any nonzero input as active movement.
+  if (fabsf(out_x) < 1e-4f)
+    out_x = 0.0f;
+  if (fabsf(out_z) < 1e-4f)
+    out_z = 0.0f;
+  ph_write_f32(cpu, src, out_x);
+  ph_write_f32(cpu, src + 8u, out_z);
   return false;
 }
 
