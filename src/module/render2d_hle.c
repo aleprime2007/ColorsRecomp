@@ -246,15 +246,12 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_802defb4(
 // runtime publishes the current presentation surface size, so resizing the
 // window or changing the display aspect recomputes the layout automatically.
 // We rewrite queued quad positions into the 640x480 framebuffer coordinate
-// system so the UI scales uniformly with the actual output width while keeping
-// its original aspect ratio:
-//   * X spans the full 4:3 design width and the runtime stretches it across the
-//     screen width, so X positions and sizes scale uniformly with screen width;
-//   * Y sizes are scaled around each element group's center by the ratio
-//     between width and height presentation scales, so round sprites stay
-//     round and grow/shrink with the screen width without pushing vertically
-//     stacked UI off-screen;
-//   * full-height backgrounds keep covering the whole frame.
+// system as a uniformly scaled, centered 4:3 canvas that fits the actual output
+// screen while preserving the UI/HUD aspect ratio:
+//   * the 640x480 UI design is scaled uniformly to fit inside the screen and
+//     centered on both axes, so round icons stay round and layout spacing is
+//     preserved at any window size or aspect ratio;
+//   * full-width/full-screen backgrounds keep covering the whole frame.
 //
 // The hook mutates the queued quads and lets the guest renderer emit them.
 // This preserves the guest GX state synchronisation, vertex cache handling
@@ -344,20 +341,31 @@ static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
     }
   }
 
-  // The runtime stretches the 640x480 framebuffer to the current presentation
-  // surface size.  X coordinates already scale with output width; scale Y
-  // sizes in framebuffer space by the ratio of width-scale to height-scale so
-  // elements get the same uniform size scale on both axes.
+  // Fit the 4:3 UI canvas uniformly inside the current presentation surface
+  // and center it.  In framebuffer coordinates, presentation supplies the
+  // stretch from 640x480 to the actual screen size; compute the inverse scale
+  // on each axis and center the remainder.
   float aspect = 16.0f / 9.0f;
   u32 screen_w = 0u, screen_h = 0u;
   if (colors_hle_screen_size(&screen_w, &screen_h) && screen_w != 0u &&
       screen_h != 0u)
     aspect = (float)screen_w / (float)screen_h;
   const float base_aspect = base_w / base_h;
-  float y_scale = (base_aspect > 0.01f) ? aspect / base_aspect : 4.0f / 3.0f;
+  float x_scale = (base_h * aspect > 1.0f) ? base_w / (base_h * aspect) : 1.0f;
+  float y_scale = (base_aspect > 0.01f) ? aspect / base_aspect : 1.0f;
+  if (!(x_scale > 0.05f && x_scale < 20.0f))
+    x_scale = 0.75f;
   if (!(y_scale > 0.05f && y_scale < 20.0f))
-    y_scale = 4.0f / 3.0f;
+    y_scale = 1.0f;
+  if (x_scale > 1.0f)
+    x_scale = 1.0f;
+  if (y_scale > 1.0f)
+    y_scale = 1.0f;
+  const float x_shift = base_w * (1.0f - x_scale) * 0.5f;
+  const float y_shift = base_h * (1.0f - y_scale) * 0.5f;
 
+  float min_x = 1.0e30f;
+  float max_x = -1.0e30f;
   float min_y = 1.0e30f;
   float max_y = -1.0e30f;
   for (u32 i = 0; i < count; ++i)
@@ -366,17 +374,23 @@ static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
     for (u32 v = 0; v < 4u; ++v)
     {
       const u8* p = q + v * RENDER2D_UI_VERTEX_BYTES;
+      const float x = render2d_load_f32(p);
       const float y = render2d_load_f32(p + 4u);
+      if (x < min_x) min_x = x;
+      if (x > max_x) max_x = x;
       if (y < min_y) min_y = y;
       if (y > max_y) max_y = y;
     }
   }
-
+  const float width = max_x - min_x;
   const float height = max_y - min_y;
+  const bool full_width =
+      (min_x <= base_w * 0.0125f && max_x >= base_w * 0.9875f &&
+       width >= base_w * 0.975f);
   const bool full_height =
       (min_y <= base_h * 0.0125f && max_y >= base_h * 0.9875f &&
        height >= base_h * 0.975f);
-  const float center_y = (min_y + max_y) * 0.5f;
+  const bool full_frame = full_width && full_height;
 
   for (u32 i = 0; i < count; ++i)
   {
@@ -384,9 +398,11 @@ static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
     for (u32 v = 0; v < 4u; ++v)
     {
       u8* p = q + v * RENDER2D_UI_VERTEX_BYTES;
+      const float x = render2d_load_f32(p);
       const float y = render2d_load_f32(p + 4u);
-      const float new_y =
-          full_height ? y : center_y + (y - center_y) * y_scale;
+      const float new_x = full_width ? x : x * x_scale + x_shift;
+      const float new_y = full_frame ? y : y * y_scale + y_shift;
+      render2d_store_f32(p, new_x);
       render2d_store_f32(p + 4u, new_y);
     }
   }
