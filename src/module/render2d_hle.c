@@ -246,12 +246,12 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_802defb4(
 // runtime publishes the current presentation surface size, so resizing the
 // window or changing the display aspect recomputes the layout automatically.
 // We rewrite queued quad positions into the 640x480 framebuffer coordinate
-// system as a uniformly scaled, centered 4:3 canvas that fits the actual output
-// screen while preserving the UI/HUD aspect ratio:
-//   * the 640x480 UI design is scaled uniformly to fit inside the screen and
-//     centered on both axes, so round icons stay round and layout spacing is
-//     preserved at any window size or aspect ratio;
-//   * full-width/full-screen backgrounds keep covering the whole frame.
+// system as a centered 16:9 UI canvas: the 4:3 design is stretched horizontally
+// to the 16:9 layout width, then that 16:9 canvas is scaled uniformly to fit
+// and centered on the actual output screen:
+//   * on a 16:9 display the stretched UI fills the frame;
+//   * on other aspects the 16:9 UI layout is centered with matching aspect;
+//   * full-screen backgrounds keep covering the whole frame.
 //
 // The hook mutates the queued quads and lets the guest renderer emit them.
 // This preserves the guest GX state synchronisation, vertex cache handling
@@ -341,28 +341,36 @@ static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
     }
   }
 
-  // Fit the 4:3 UI canvas uniformly inside the current presentation surface
-  // and center it.  In framebuffer coordinates, presentation supplies the
-  // stretch from 640x480 to the actual screen size; compute the inverse scale
-  // on each axis and center the remainder.
-  float aspect = 16.0f / 9.0f;
+  // Change the 4:3 UI canvas aspect ratio to 16:9, then scale that 16:9 canvas
+  // uniformly to fit and center in the actual output screen.  In framebuffer
+  // coordinates the presentation stretch supplies the width scaling.
+  const float target_aspect = 16.0f / 9.0f;
+  float aspect = target_aspect;
   u32 screen_w = 0u, screen_h = 0u;
   if (colors_hle_screen_size(&screen_w, &screen_h) && screen_w != 0u &&
       screen_h != 0u)
     aspect = (float)screen_w / (float)screen_h;
-  const float base_aspect = base_w / base_h;
-  float x_scale = (base_h * aspect > 1.0f) ? base_w / (base_h * aspect) : 1.0f;
-  float y_scale = (base_aspect > 0.01f) ? aspect / base_aspect : 1.0f;
+
+  float x_scale = 1.0f;
+  float y_scale = 1.0f;
+  float x_shift = 0.0f;
+  float y_shift = 0.0f;
+  if (aspect <= target_aspect)
+  {
+    // Fit the 16:9 canvas to the screen width; center it vertically.
+    y_scale = aspect / target_aspect;
+    y_shift = base_h * (1.0f - y_scale) * 0.5f;
+  }
+  else
+  {
+    // Fit the 16:9 canvas to the screen height; center it horizontally.
+    x_scale = target_aspect / aspect;
+    x_shift = base_w * (1.0f - x_scale) * 0.5f;
+  }
   if (!(x_scale > 0.05f && x_scale < 20.0f))
-    x_scale = 0.75f;
+    x_scale = 1.0f;
   if (!(y_scale > 0.05f && y_scale < 20.0f))
     y_scale = 1.0f;
-  if (x_scale > 1.0f)
-    x_scale = 1.0f;
-  if (y_scale > 1.0f)
-    y_scale = 1.0f;
-  const float x_shift = base_w * (1.0f - x_scale) * 0.5f;
-  const float y_shift = base_h * (1.0f - y_scale) * 0.5f;
 
   float min_x = 1.0e30f;
   float max_x = -1.0e30f;
@@ -400,7 +408,7 @@ static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
       u8* p = q + v * RENDER2D_UI_VERTEX_BYTES;
       const float x = render2d_load_f32(p);
       const float y = render2d_load_f32(p + 4u);
-      const float new_x = full_width ? x : x * x_scale + x_shift;
+      const float new_x = full_frame ? x : x * x_scale + x_shift;
       const float new_y = full_frame ? y : y * y_scale + y_shift;
       render2d_store_f32(p, new_x);
       render2d_store_f32(p + 4u, new_y);
