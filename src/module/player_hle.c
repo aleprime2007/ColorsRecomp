@@ -93,38 +93,14 @@ static inline bool ph_load_ptr_field(CPUState* cpu, u32 base, u32 off, u32* out)
   return ph_read32(cpu, base + off, out);
 }
 
-static inline float ph_bits_to_f32(u32 bits)
-{
-  union { u32 u; float f; } v;
-  v.u = bits;
-  return v.f;
-}
-
-static inline u32 ph_f32_to_bits(float value)
-{
-  union { u32 u; float f; } v;
-  v.f = value;
-  return v.u;
-}
-
-static inline bool ph_read_f32(CPUState* cpu, u32 addr, float* out)
-{
-  u32 bits;
-  if (!ph_read32(cpu, addr, &bits))
-    return false;
-  *out = ph_bits_to_f32(bits);
-  return true;
-}
-
-static inline bool ph_write_f32(CPUState* cpu, u32 addr, float value)
-{
-  return ph_write32(cpu, addr, ph_f32_to_bits(value));
-}
-
-// The CStateResultPose state is only active while the result screen is shown.
-// The result screen reuses the gameplay player actor; during that state the
-// movement input vector is constrained to its 2D plane (no depth component).
+// The result screen runs a fresh Player3DNormal actor in an otherwise normal
+// action state machine, so CStateResultPose is not necessarily entered there.
+// Track the result-screen lifecycle from the player state machine instead:
+// CStateGoal (state 59) marks the end of the stage, the next Player3DNormal
+// constructed is the result-screen actor, and a new player outside that
+// transition is a normal gameplay actor.
 static bool g_ph_result_screen_active;
+static bool g_ph_result_pending;
 
 void colors_player_hle_set_result_screen(bool active)
 {
@@ -144,48 +120,52 @@ static bool ph_result_state_enter(CPUState* cpu)
   return false;
 }
 
-static bool ph_result_state_exit(CPUState* cpu)
+// 0x80033878: CStateGOC::SetState.  State 59 (CStateGoal) is entered when the
+// stage goal is reached just before the result actor is built; state 61
+// (CStateStartEventWait) starts a fresh gameplay stage.
+static bool ph_track_player_state(CPUState* cpu)
 {
-  (void)cpu;
-  g_ph_result_screen_active = false;
-  // Let the original destructor run.
+  const u32 state_id = cpu->gpr[4];
+  if (state_id == 59u)
+  {
+    g_ph_result_pending = true;
+  }
+  else if (state_id == 60u)
+  {
+    g_ph_result_screen_active = true;
+  }
+  else if (state_id == 61u)
+  {
+    g_ph_result_pending = false;
+    g_ph_result_screen_active = false;
+  }
   return false;
 }
 
-static bool ph_player_ctor_clear_result(CPUState* cpu)
+// 0x80055884: Player3DNormal constructor.  The actor constructed right after
+// CStateGoal is the result-screen actor; any other actor is gameplay.
+static bool ph_track_player_ctor(CPUState* cpu)
 {
   (void)cpu;
-  // A fresh player object cannot be in a result screen yet.
-  g_ph_result_screen_active = false;
+  g_ph_result_screen_active = g_ph_result_pending;
+  g_ph_result_pending = false;
   return false;
 }
 
 // 0x80052f54: posture += input vector.  During the result screen keep only the
-// two in-plane components of the accumulated movement input so Sonic can move
-// in 2D instead of roaming the result diorama in 3D.
+// two in-plane components of the movement input so Sonic can move left/right
+// and jump in 2D instead of roaming the result diorama in 3D.  Clear the depth
+// component of the temporary source vector and let the original paired-single
+// vector add run, preserving its FPU state exactly.
 static bool ph_80052f54(CPUState* cpu)
 {
   if (!g_ph_result_screen_active)
     return false;
-  const u32 dst = cpu->gpr[3] + 324u;
   const u32 src = cpu->gpr[4];
-  if ((dst & 3u) != 0u || (src & 3u) != 0u)
+  if ((src & 3u) != 0u)
     return false;
-  for (u32 i = 0; i < 3u; ++i)
-  {
-    float a = 0.0f;
-    float b = 0.0f;
-    if (!ph_read_f32(cpu, dst + i * 4u, &a) ||
-        !ph_read_f32(cpu, src + i * 4u, &b))
-      return false;
-    float result = a + b;
-    if (i == 2u)
-      result = 0.0f;
-    if (!ph_write_f32(cpu, dst + i * 4u, result))
-      return false;
-  }
-  cpu->downcount -= 8;
-  return true;
+  ph_write32(cpu, src + 8u, 0u);
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -497,9 +477,8 @@ static bool ph_80032754(CPUState* cpu) { return ph_const_leaf(cpu, 0x80759e48u);
 
 const ColorsPlayerHleEntry colors_player_hle_entries[] = {
   { 0x8003219cu, ph_result_state_enter },
-  { 0x80032a28u, ph_result_state_exit },
-  { 0x80027608u, ph_player_ctor_clear_result },
-  { 0x80045b20u, ph_player_ctor_clear_result },
+  { 0x80033878u, ph_track_player_state },
+  { 0x80055884u, ph_track_player_ctor },
   { 0x80052f54u, ph_80052f54 },
   { 0x8002e020u, ph_8002e020 },
   { 0x8002e07cu, ph_8002e07c },
