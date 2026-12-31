@@ -13,6 +13,7 @@
 
 #include "render2d_hle.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static inline u32 render2d_load_be32(const u8* p)
@@ -228,4 +229,216 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_802defb4(
   ctx->downcount -= 71;
   ctx->pc = ctx->lr & ~3u;
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Widescreen UI/HUD layout
+// ---------------------------------------------------------------------------
+//
+// The game lays its 2D UI/HUD out on a 640x480 virtual screen and draws it
+// through a single global quad queue (128 quads of four 20-byte vertices at
+// 0x808512E0, count at 0x80853AE0).  Dolphin's widescreen presentation
+// stretches the 640x480 framebuffer to the actual output surface, which keeps
+// 3D correct but also stretches 2D UI/HUD sprites horizontally.
+//
+// The runtime enables this path only when widescreen_hack is on, and
+// COLORS_WIDESCREEN_HLE=0 opts the module-side layout pass back out.  The host
+// runtime publishes the current presentation surface size, so resizing the
+// window or changing the display aspect recomputes the layout automatically.
+// We rewrite queued X positions into the 640x480 framebuffer coordinate system
+// as if the UI had been laid out on a canvas whose width matches the actual
+// output aspect ratio:
+//   * sprites keep their vertical pixel scale, so X is scaled by
+//     (base_width * screen_height) / (base_height * screen_width) and become
+//     square again after presentation stretches the frame;
+//   * full-width backgrounds keep covering the whole frame instead of shrinking;
+//   * left-anchored elements stay at x=0, right-anchored elements keep their
+//     right margin, and centered groups stay centered.
+//
+// The hook mutates the queued quads and lets the guest renderer emit them.
+// This preserves the guest GX state synchronisation, vertex cache handling
+// and exact cycle cost, including the dirty-shadow fallback path.
+
+#define RENDER2D_UI_SCREEN_ADDR 0x80851260u
+#define RENDER2D_UI_QUEUE_ADDR 0x808512E0u
+#define RENDER2D_UI_COUNT_ADDR 0x80853AE0u
+#define RENDER2D_UI_MAX_QUADS 128u
+#define RENDER2D_UI_QUAD_BYTES 80u
+#define RENDER2D_UI_VERTEX_BYTES 20u
+#define RENDER2D_UI_BASE_WIDTH 640.0f
+#define RENDER2D_UI_BASE_HEIGHT 480.0f
+
+static int render2d_ui_queue_transformed;
+
+static inline float render2d_load_f32(const u8* p)
+{
+  const u32 u = render2d_load_be32(p);
+  float f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+static inline void render2d_store_f32(u8* p, float f)
+{
+  u32 u;
+  memcpy(&u, &f, sizeof(u));
+  render2d_store_be32(p, u);
+}
+
+static bool render2d_env_disabled(const char* name)
+{
+  const char* value = getenv(name);
+  if (!value || !*value)
+    return false;
+  return value[0] == '0' || value[0] == 'n' || value[0] == 'N' ||
+         value[0] == 'f' || value[0] == 'F' ||
+         (value[0] == 'o' && value[1] == 'f' && value[2] == 'f' &&
+          value[3] == '\0');
+}
+
+__attribute__((visibility("hidden"))) bool
+colors_hle_render2d_widescreen_enabled(void)
+{
+  static int enabled = -1;
+  if (enabled < 0)
+  {
+    const char* value = getenv("COLORS_WIDESCREEN_HACK");
+    enabled = (value && *value && !render2d_env_disabled("COLORS_WIDESCREEN_HACK") &&
+               !render2d_env_disabled("COLORS_WIDESCREEN_HLE")) ? 1 : 0;
+  }
+  return enabled != 0;
+}
+
+static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
+{
+  if (render2d_ui_queue_transformed)
+    return;
+  const u8* countp = colors_hle_guest_ptr(ctx, RENDER2D_UI_COUNT_ADDR, 4u);
+  if (!countp)
+    return;
+  const u32 count = render2d_load_be32(countp);
+  if (count == 0u || count > RENDER2D_UI_MAX_QUADS)
+  {
+    render2d_ui_queue_transformed = 1;
+    return;
+  }
+  u8* quads = colors_hle_guest_ptr(ctx, RENDER2D_UI_QUEUE_ADDR,
+                                   count * RENDER2D_UI_QUAD_BYTES);
+  if (!quads)
+    return;
+
+  // The UI library keeps its virtual canvas dimensions in the first screen
+  // transform struct (width at +0, height at +4).
+  float base_w = RENDER2D_UI_BASE_WIDTH;
+  float base_h = RENDER2D_UI_BASE_HEIGHT;
+  const u8* screenp = colors_hle_guest_ptr(ctx, RENDER2D_UI_SCREEN_ADDR, 8u);
+  if (screenp)
+  {
+    const float w = render2d_load_f32(screenp + 0u);
+    const float h = render2d_load_f32(screenp + 4u);
+    if (w > 1.0f && w < 10000.0f && h > 1.0f && h < 10000.0f)
+    {
+      base_w = w;
+      base_h = h;
+    }
+  }
+
+  // Use the current host presentation surface aspect so the UI adapts live to
+  // window resizes and display aspect changes.  Fall back to 16:9 when the
+  // runtime bridge is unavailable (e.g. an isolated module test harness).
+  float aspect = 16.0f / 9.0f;
+  u32 screen_w = 0u, screen_h = 0u;
+  if (colors_hle_screen_size(&screen_w, &screen_h) && screen_w != 0u &&
+      screen_h != 0u)
+    aspect = (float)screen_w / (float)screen_h;
+  float scale = (base_h * aspect > 1.0f) ? base_w / (base_h * aspect) : 0.75f;
+  if (!(scale > 0.05f && scale < 20.0f))
+    scale = 0.75f;
+  const float right_shift = base_w * (1.0f - scale);
+  const float center_shift = right_shift * 0.5f;
+
+  float min_x = 1.0e30f;
+  float max_x = -1.0e30f;
+  for (u32 i = 0; i < count; ++i)
+  {
+    u8* q = quads + i * RENDER2D_UI_QUAD_BYTES;
+    for (u32 v = 0; v < 4u; ++v)
+    {
+      const u8* p = q + v * RENDER2D_UI_VERTEX_BYTES;
+      const float x = render2d_load_f32(p);
+      if (x < min_x) min_x = x;
+      if (x > max_x) max_x = x;
+    }
+  }
+
+  const float width = max_x - min_x;
+  const float left_margin = min_x;
+  const float right_margin = base_w - max_x;
+  const bool full_width =
+      (min_x <= base_w * 0.0125f && max_x >= base_w * 0.9875f &&
+       width >= base_w * 0.975f);
+
+  float x_scale = scale;
+  float shift = 0.0f;
+  if (full_width)
+  {
+    x_scale = 1.0f;
+    shift = 0.0f;
+  }
+  else
+  {
+    float margin_delta = left_margin - right_margin;
+    if (margin_delta < 0.0f)
+      margin_delta = -margin_delta;
+    float center_tolerance = width * 0.15f;
+    const float min_center_tolerance = base_h * 0.10f;
+    if (center_tolerance < min_center_tolerance)
+      center_tolerance = min_center_tolerance;
+    if (margin_delta <= center_tolerance)
+      shift = center_shift;
+    else if (right_margin < left_margin)
+      shift = right_shift;
+  }
+
+  for (u32 i = 0; i < count; ++i)
+  {
+    u8* q = quads + i * RENDER2D_UI_QUAD_BYTES;
+    for (u32 v = 0; v < 4u; ++v)
+    {
+      u8* p = q + v * RENDER2D_UI_VERTEX_BYTES;
+      const float x = render2d_load_f32(p);
+      render2d_store_f32(p, x * x_scale + shift);
+    }
+  }
+  render2d_ui_queue_transformed = 1;
+}
+
+__attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec60c(
+    CPUState* cpu)
+{
+  (void)cpu;
+  render2d_ui_queue_transformed = 0;
+  return false;
+}
+
+__attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec854(
+    CPUState* cpu)
+{
+  (void)cpu;
+  render2d_ui_queue_transformed = 0;
+  return false;
+}
+
+__attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec784(
+    CPUState* cpu)
+{
+  render2d_widescreen_transform_ui_queue(cpu);
+  return false;
+}
+
+__attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec964(
+    CPUState* cpu)
+{
+  render2d_widescreen_transform_ui_queue(cpu);
+  return false;
 }

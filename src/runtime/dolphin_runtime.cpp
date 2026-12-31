@@ -36,6 +36,7 @@
 #include "UICommon/UICommon.h"
 #include "VideoCommon/FrameDumper.h"
 #include "VideoCommon/PerformanceMetrics.h"
+#include "VideoCommon/Present.h"
 #include "VideoCommon/VideoEvents.h"
 #include "VideoCommon/VideoConfig.h"
 #include "automation_protocol.hpp"
@@ -65,6 +66,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+extern "C" void colors_runtime_update_screen_size(unsigned int width,
+                                                  unsigned int height);
 
 namespace {
 std::mutex s_runtime_mutex;
@@ -203,6 +207,19 @@ bool EnvBoolean(const char *name, bool fallback) {
 // overrides it for scripts (the runner maps --60fps/--no-60fps onto it).
 bool Colors60FpsEnabled(bool configured) {
   return EnvBoolean("COLORS_60FPS", configured);
+}
+
+// Forward the resolved config.ini widescreen_hack value to the recompiled
+// module so its 2D UI/HUD HLE lays out sprites for the same mode Dolphin
+// presents.  The module side can be disabled independently with
+// COLORS_WIDESCREEN_HLE=0.
+void PublishColorsWidescreenHack(bool enabled) {
+  const char *value = enabled ? "1" : "0";
+#ifdef _WIN32
+  _putenv_s("COLORS_WIDESCREEN_HACK", value);
+#else
+  setenv("COLORS_WIDESCREEN_HACK", value, 1);
+#endif
 }
 
 u32 ResolveIdlePc(const std::string &game_id) {
@@ -947,6 +964,11 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
         RuntimeError{RuntimeErrorCode::AlreadyActive,
                      "only one ModernGekko runtime may be active per process"}};
 
+  // Publish this before validating/opening the module: module validation calls
+  // staticrecomp_get_module(), which initialises the module-side HLE tables.
+  const bool widescreen_hack = config.graphics.widescreen_hack;
+  PublishColorsWidescreenHack(widescreen_hack);
+
   GameInspectResult inspected = InspectGame(config.game_root);
   if (!inspected)
     return {{}, RuntimeError{RuntimeErrorCode::InvalidGame, inspected.error}};
@@ -1013,7 +1035,7 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   // some Windows Vulkan drivers).
   Config::SetBase(Config::GFX_BORDERLESS_FULLSCREEN, true);
   Config::SetBase(Config::GFX_VSYNC, impl->config.vsync);
-  if (impl->config.graphics.widescreen_hack) {
+  if (widescreen_hack) {
     Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::Stretch);
     Config::SetBase(Config::GFX_WIDESCREEN_HACK, true);
   }
@@ -1421,6 +1443,13 @@ RuntimeRunResult Runtime::Run() {
                                                    std::memory_order_relaxed);
         m_impl->automation_state.present_count.store(info.present_count,
                                                      std::memory_order_relaxed);
+        if (g_presenter) {
+          const int width = g_presenter->GetBackbufferWidth();
+          const int height = g_presenter->GetBackbufferHeight();
+          if (width > 0 && height > 0)
+            colors_runtime_update_screen_size(static_cast<unsigned int>(width),
+                                              static_cast<unsigned int>(height));
+        }
       });
   if (!m_impl->config.automation.directory.empty()) {
     m_impl->automation_thread =

@@ -213,10 +213,12 @@ typedef unsigned short (*ColorsRuntimeMiRead16Fn)(unsigned int);
 typedef void (*ColorsRuntimeMiWrite16Fn)(unsigned int, unsigned short);
 typedef unsigned int (*ColorsRuntimeMiTimer7Fn)(void);
 typedef void (*ColorsRuntimeGxWriteBytesFn)(CPUState*, const unsigned char*, unsigned int);
+typedef int (*ColorsRuntimeScreenSizeFn)(unsigned int*, unsigned int*);
 static ColorsRuntimeMiRead16Fn colors_runtime_mi_read16;
 static ColorsRuntimeMiWrite16Fn colors_runtime_mi_write16;
 static ColorsRuntimeMiTimer7Fn colors_runtime_mi_timer7;
 static ColorsRuntimeGxWriteBytesFn colors_runtime_gx_write_bytes;
+static ColorsRuntimeScreenSizeFn colors_runtime_screen_size;
 
 static void colors_resolve_runtime_hooks(void)
 {
@@ -231,6 +233,8 @@ static void colors_resolve_runtime_hooks(void)
       (ColorsRuntimeMiTimer7Fn)(void*)GetProcAddress(hm, "colors_runtime_mi_timer7");
   colors_runtime_gx_write_bytes =
       (ColorsRuntimeGxWriteBytesFn)(void*)GetProcAddress(hm, "colors_runtime_gx_write_bytes");
+  colors_runtime_screen_size =
+      (ColorsRuntimeScreenSizeFn)(void*)GetProcAddress(hm, "colors_runtime_screen_size");
 }
 #else
 extern unsigned short colors_runtime_mi_read16(unsigned int offset) __attribute__((weak));
@@ -239,6 +243,8 @@ extern void colors_runtime_mi_write16(unsigned int offset, unsigned short value)
 extern unsigned int colors_runtime_mi_timer7(void) __attribute__((weak));
 extern void colors_runtime_gx_write_bytes(CPUState* cpu, const unsigned char* data,
                                          unsigned int len) __attribute__((weak));
+extern int colors_runtime_screen_size(unsigned int* width, unsigned int* height)
+    __attribute__((weak));
 static inline void colors_resolve_runtime_hooks(void) {}
 #endif
 
@@ -3079,6 +3085,21 @@ __attribute__((visibility("hidden"))) u32 colors_hle_fpr_f32_bits(
   return colors_f32_to_bits_guest(cpu->fpr[reg]);
 }
 
+__attribute__((visibility("hidden"))) bool colors_hle_screen_size(
+    u32* width, u32* height)
+{
+  if (!width || !height)
+    return false;
+  if (!colors_runtime_screen_size)
+    return false;
+  unsigned int w = 0, h = 0;
+  if (!colors_runtime_screen_size(&w, &h) || w == 0u || h == 0u)
+    return false;
+  *width = (u32)w;
+  *height = (u32)h;
+  return true;
+}
+
 static inline void colors_hle_mtx_point_local(const u8* m, const u8* v, f32 out[3])
 {
   const f32 x = colors_load_f32_guest(v + 0u);
@@ -4445,6 +4466,13 @@ static void colors_sdk_hle_init(void)
     for (unsigned i = 0; i < colors_arc_hle_entry_count; ++i)
       colors_sdk_hle_add(colors_arc_hle_entries[i].address,
                          colors_arc_hle_entries[i].fn);
+  }
+  if (colors_hle_render2d_widescreen_enabled())
+  {
+    colors_sdk_hle_add(0x805EC60Cu, colors_hle_render2d_805ec60c);
+    colors_sdk_hle_add(0x805EC854u, colors_hle_render2d_805ec854);
+    colors_sdk_hle_add(0x805EC784u, colors_hle_render2d_805ec784);
+    colors_sdk_hle_add(0x805EC964u, colors_hle_render2d_805ec964);
   }
 }
 

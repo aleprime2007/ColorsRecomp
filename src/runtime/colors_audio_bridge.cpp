@@ -25,6 +25,8 @@
 namespace
 {
 std::atomic<bool> s_rate_initialised{false};
+std::atomic<unsigned int> s_screen_width{0};
+std::atomic<unsigned int> s_screen_height{0};
 
 inline std::uint16_t Swap16(std::uint16_t v)
 {
@@ -122,4 +124,25 @@ extern "C" COLORS_AUDIO_EXPORT void colors_runtime_mi_write16(unsigned int offse
 extern "C" COLORS_AUDIO_EXPORT unsigned int colors_runtime_mi_timer7(void)
 {
   return Core::System::GetInstance().GetMemoryInterface().FastReadTimerPacked(7u);
+}
+
+extern "C" COLORS_AUDIO_EXPORT void colors_runtime_update_screen_size(
+    unsigned int width, unsigned int height)
+{
+  s_screen_width.store(width, std::memory_order_relaxed);
+  s_screen_height.store(height, std::memory_order_relaxed);
+}
+
+extern "C" COLORS_AUDIO_EXPORT int colors_runtime_screen_size(
+    unsigned int* width, unsigned int* height)
+{
+  if (!width || !height)
+    return 0;
+  const unsigned int w = s_screen_width.load(std::memory_order_relaxed);
+  const unsigned int h = s_screen_height.load(std::memory_order_relaxed);
+  if (w == 0u || h == 0u)
+    return 0;
+  *width = w;
+  *height = h;
+  return 1;
 }
