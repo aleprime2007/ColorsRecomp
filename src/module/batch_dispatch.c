@@ -64,6 +64,7 @@
 #include "shader_hle.h"
 #include "render2d_hle.h"
 #include "player_hle.h"
+#include "particle_hle.h"
 #include "generated.h"
 
 #include <math.h>
@@ -4425,6 +4426,15 @@ static void colors_sdk_hle_init(void)
     for (unsigned i = 0; i < colors_player_hle_entry_count; ++i)
       colors_sdk_hle_add(colors_player_hle_entries[i].address,
                          colors_player_hle_entries[i].fn);
+  }
+  const char* particle_hle = getenv("COLORS_PARTICLE_HLE");
+  if (!particle_hle || !*particle_hle ||
+      !(particle_hle[0] == '0' || particle_hle[0] == 'n' || particle_hle[0] == 'N' ||
+        particle_hle[0] == 'f' || particle_hle[0] == 'F'))
+  {
+    for (unsigned i = 0; i < colors_particle_hle_entry_count; ++i)
+      colors_sdk_hle_add(colors_particle_hle_entries[i].address,
+                         colors_particle_hle_entries[i].fn);
   }
 }
 
