@@ -66,7 +66,6 @@ static inline f64 pt_force25_double(f64 value)
   return result;
 }
 
-
 // 0x80348C20: approximate length of a 3-float vector.
 static f32 pt_sqrt3_approx(const f32 v[3])
 {
@@ -581,7 +580,6 @@ static bool pt_80585a90(CPUState* cpu)
   return true;
 }
 
-
 // Intrusive-list helpers shared by the EF particles and the game's effect
 // manager.  0x805C1540 returns the next node (or the head when node==0);
 // 0x805C14D0 unlinks a node and decrements the list count.
@@ -682,7 +680,6 @@ static bool pt_8057f1c0(CPUState* cpu)
   return true;
 }
 
-
 // 0x8057DEC0 / 0x8057DF30: walk the effect/emitter list and advance the
 // per-node lifetime counter and state flags.  Both are pure guest-memory
 // loops; no FP or GX state is touched.
@@ -763,7 +760,7 @@ static bool pt_8057df30(CPUState* cpu)
     const u8* nextp = colors_hle_guest_ptr(cpu, node + offset + 4u, 4u);
     if (!n || !nextp)
       return false;
-    if (pt_be32(n + 12u) == 1u && pt_be32(n + 216u) != 3u)
+    if (pt_be32(n + 12u) == 1u && pt_be32(n + 216u) == 3u)
       pt_put_be32(n + 216u, 1u);
     node = pt_be32(nextp);
     ++count;
