@@ -245,15 +245,16 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_802defb4(
 // COLORS_WIDESCREEN_HLE=0 opts the module-side layout pass back out.  The host
 // runtime publishes the current presentation surface size, so resizing the
 // window or changing the display aspect recomputes the layout automatically.
-// We rewrite queued X positions into the 640x480 framebuffer coordinate system
-// as if the UI had been laid out on a canvas whose width matches the actual
-// output aspect ratio:
-//   * sprites keep their vertical pixel scale, so X is scaled by
-//     (base_width * screen_height) / (base_height * screen_width) and become
-//     square again after presentation stretches the frame;
-//   * full-width backgrounds keep covering the whole frame instead of shrinking;
-//   * left-anchored elements stay at x=0, right-anchored elements keep their
-//     right margin, and centered groups stay centered.
+// We rewrite queued quad positions into the 640x480 framebuffer coordinate
+// system so the UI scales uniformly with the actual output width while keeping
+// its original aspect ratio:
+//   * X spans the full 4:3 design width and the runtime stretches it across the
+//     screen width, so X positions and sizes scale uniformly with screen width;
+//   * Y sizes are scaled around each element group's center by the ratio
+//     between width and height presentation scales, so round sprites stay
+//     round and grow/shrink with the screen width without pushing vertically
+//     stacked UI off-screen;
+//   * full-height backgrounds keep covering the whole frame.
 //
 // The hook mutates the queued quads and lets the guest renderer emit them.
 // This preserves the guest GX state synchronisation, vertex cache handling
@@ -343,62 +344,39 @@ static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
     }
   }
 
-  // Use the current host presentation surface aspect so the UI adapts live to
-  // window resizes and display aspect changes.  Fall back to 16:9 when the
-  // runtime bridge is unavailable (e.g. an isolated module test harness).
+  // The runtime stretches the 640x480 framebuffer to the current presentation
+  // surface size.  X coordinates already scale with output width; scale Y
+  // sizes in framebuffer space by the ratio of width-scale to height-scale so
+  // elements get the same uniform size scale on both axes.
   float aspect = 16.0f / 9.0f;
   u32 screen_w = 0u, screen_h = 0u;
   if (colors_hle_screen_size(&screen_w, &screen_h) && screen_w != 0u &&
       screen_h != 0u)
     aspect = (float)screen_w / (float)screen_h;
-  float scale = (base_h * aspect > 1.0f) ? base_w / (base_h * aspect) : 0.75f;
-  if (!(scale > 0.05f && scale < 20.0f))
-    scale = 0.75f;
-  const float right_shift = base_w * (1.0f - scale);
-  const float center_shift = right_shift * 0.5f;
+  const float base_aspect = base_w / base_h;
+  float y_scale = (base_aspect > 0.01f) ? aspect / base_aspect : 4.0f / 3.0f;
+  if (!(y_scale > 0.05f && y_scale < 20.0f))
+    y_scale = 4.0f / 3.0f;
 
-  float min_x = 1.0e30f;
-  float max_x = -1.0e30f;
+  float min_y = 1.0e30f;
+  float max_y = -1.0e30f;
   for (u32 i = 0; i < count; ++i)
   {
-    u8* q = quads + i * RENDER2D_UI_QUAD_BYTES;
+    const u8* q = quads + i * RENDER2D_UI_QUAD_BYTES;
     for (u32 v = 0; v < 4u; ++v)
     {
       const u8* p = q + v * RENDER2D_UI_VERTEX_BYTES;
-      const float x = render2d_load_f32(p);
-      if (x < min_x) min_x = x;
-      if (x > max_x) max_x = x;
+      const float y = render2d_load_f32(p + 4u);
+      if (y < min_y) min_y = y;
+      if (y > max_y) max_y = y;
     }
   }
 
-  const float width = max_x - min_x;
-  const float left_margin = min_x;
-  const float right_margin = base_w - max_x;
-  const bool full_width =
-      (min_x <= base_w * 0.0125f && max_x >= base_w * 0.9875f &&
-       width >= base_w * 0.975f);
-
-  float x_scale = scale;
-  float shift = 0.0f;
-  if (full_width)
-  {
-    x_scale = 1.0f;
-    shift = 0.0f;
-  }
-  else
-  {
-    float margin_delta = left_margin - right_margin;
-    if (margin_delta < 0.0f)
-      margin_delta = -margin_delta;
-    float center_tolerance = width * 0.15f;
-    const float min_center_tolerance = base_h * 0.10f;
-    if (center_tolerance < min_center_tolerance)
-      center_tolerance = min_center_tolerance;
-    if (margin_delta <= center_tolerance)
-      shift = center_shift;
-    else if (right_margin < left_margin)
-      shift = right_shift;
-  }
+  const float height = max_y - min_y;
+  const bool full_height =
+      (min_y <= base_h * 0.0125f && max_y >= base_h * 0.9875f &&
+       height >= base_h * 0.975f);
+  const float center_y = (min_y + max_y) * 0.5f;
 
   for (u32 i = 0; i < count; ++i)
   {
@@ -406,13 +384,14 @@ static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
     for (u32 v = 0; v < 4u; ++v)
     {
       u8* p = q + v * RENDER2D_UI_VERTEX_BYTES;
-      const float x = render2d_load_f32(p);
-      render2d_store_f32(p, x * x_scale + shift);
+      const float y = render2d_load_f32(p + 4u);
+      const float new_y =
+          full_height ? y : center_y + (y - center_y) * y_scale;
+      render2d_store_f32(p + 4u, new_y);
     }
   }
   render2d_ui_queue_transformed = 1;
 }
-
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec60c(
     CPUState* cpu)
 {
