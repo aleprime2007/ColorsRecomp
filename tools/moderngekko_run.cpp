@@ -45,7 +45,7 @@
 
 namespace {
 #ifndef MODERNGEKKO_RUNNER_NAME
-#define MODERNGEKKO_RUNNER_NAME "ColorsRecomp"
+#define MODERNGEKKO_RUNNER_NAME "Colors Recompiled"
 #endif
 
 #ifndef MODERNGEKKO_USER_DIRECTORY_NAME
@@ -224,10 +224,6 @@ std::string RequiredGameError(const moderngekko::GameMetadata &metadata) {
 #ifdef MODERNGEKKO_REQUIRED_REL_SHA256
   if (metadata.rel_sha256 != MODERNGEKKO_REQUIRED_REL_SHA256)
     return "_Main.rel does not match the pinned release";
-#endif
-#ifdef MODERNGEKKO_REQUIRED_ASSETS_SHA256
-  if (metadata.assets_sha256 != MODERNGEKKO_REQUIRED_ASSETS_SHA256)
-    return "game assets do not match the pinned release";
 #endif
   return {};
 }
