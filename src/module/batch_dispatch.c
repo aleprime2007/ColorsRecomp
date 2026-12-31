@@ -65,6 +65,7 @@
 #include "render2d_hle.h"
 #include "player_hle.h"
 #include "particle_hle.h"
+#include "arc_hle.h"
 #include "generated.h"
 
 #include <math.h>
@@ -4435,6 +4436,15 @@ static void colors_sdk_hle_init(void)
     for (unsigned i = 0; i < colors_particle_hle_entry_count; ++i)
       colors_sdk_hle_add(colors_particle_hle_entries[i].address,
                          colors_particle_hle_entries[i].fn);
+  }
+  const char* arc_hle = getenv("COLORS_ARC_HLE");
+  if (!arc_hle || !*arc_hle ||
+      !(arc_hle[0] == '0' || arc_hle[0] == 'n' || arc_hle[0] == 'N' ||
+        arc_hle[0] == 'f' || arc_hle[0] == 'F'))
+  {
+    for (unsigned i = 0; i < colors_arc_hle_entry_count; ++i)
+      colors_sdk_hle_add(colors_arc_hle_entries[i].address,
+                         colors_arc_hle_entries[i].fn);
   }
 }
 
