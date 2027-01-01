@@ -719,9 +719,14 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
     target_sources(moderngekko PRIVATE
         src/runtime/dolphin_runtime.cpp
         tools/automation_protocol.cpp
+        tools/frontend_config.cpp
         vendor/dolphin/Source/Core/DolphinNoGUI/Platform.cpp
         vendor/dolphin/Source/Core/DolphinNoGUI/PlatformHeadless.cpp
     )
+    if(MODERNGEKKO_GAMECUBE_CONTROLLERS)
+        target_compile_definitions(moderngekko PRIVATE
+            MODERNGEKKO_GAMECUBE_CONTROLLERS=1)
+    endif()
     if(NOT ANDROID)
         target_sources(moderngekko PRIVATE
             vendor/dolphin/Source/Core/InputCommon/ControllerInterface/Touch/InputOverrider.cpp)
@@ -809,7 +814,6 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
         tools/moderngekko_run.cpp
         tools/netplay_compatibility.cpp
         tools/netplay_session.cpp
-        tools/frontend_config.cpp
         tools/dol_patch.cpp
         src/runtime/colors_audio_bridge.cpp
         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdl3.cpp
@@ -920,7 +924,6 @@ if(MODERNGEKKO_ENABLE_DOLPHIN_RUNTIME)
 
     add_executable(moderngekko-launcher
         tools/moderngekko_launcher.cpp
-        tools/frontend_config.cpp
         tools/dol_patch.cpp
         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdl3.cpp
         vendor/dolphin/Externals/imgui/imgui/backends/imgui_impl_sdlrenderer3.cpp)

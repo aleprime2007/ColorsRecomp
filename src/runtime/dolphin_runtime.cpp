@@ -43,6 +43,7 @@
 #include "VideoCommon/VideoConfig.h"
 #include "automation_protocol.hpp"
 #include "dolphin_runtime_internal.hpp"
+#include "frontend_config.hpp"
 #include "moderngekko/cpu_state.h"
 #include "moderngekko/mod_loader.hpp"
 #include "moderngekko/module_loader.hpp"
@@ -60,6 +61,7 @@
 #include <cstring>
 #include <fstream>
 #include <fmt/format.h>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <span>
@@ -80,8 +82,36 @@ std::string s_window_title;
 bool s_show_fps_in_title = true;
 bool s_external_ui_common = false;
 std::unique_ptr<BootSessionData> s_boot_session_data;
+std::filesystem::path s_frontend_config_directory;
+std::function<void(bool)> s_fullscreen_changed_callback;
+std::function<void(bool)> s_stats_changed_callback;
 std::atomic<unsigned long long> s_hle_virtual_ticks{0};
 std::atomic<long long> s_hle_virtual_anchor_ns{0};
+
+bool SaveRuntimeFrontendConfig(bool update_fullscreen, bool fullscreen,
+                               bool update_stats, bool show_stats) {
+  if (s_frontend_config_directory.empty())
+    return false;
+  auto config =
+      moderngekko::frontend::LoadConfig(s_frontend_config_directory, true);
+  if (!config) {
+    std::fprintf(stderr, "[config] could not load config.ini: %s\n",
+                 config.error.c_str());
+    return false;
+  }
+  if (update_fullscreen)
+    config.fullscreen = fullscreen;
+  if (update_stats)
+    config.show_stats = show_stats;
+  std::string error;
+  if (!moderngekko::frontend::SaveConfig(s_frontend_config_directory, config,
+                                         &error)) {
+    std::fprintf(stderr, "[config] could not save config.ini: %s\n",
+                 error.c_str());
+    return false;
+  }
+  return true;
+}
 
 struct AntiAliasingSelection {
   unsigned int samples = 1;
@@ -599,6 +629,21 @@ bool Host_RendererHasFocus() {
 bool Host_RendererHasFullFocus() { return Host_RendererHasFocus(); }
 bool Host_RendererIsFullscreen() {
   return s_platform && s_platform->IsWindowFullscreen();
+}
+void Host_FullscreenChanged(bool fullscreen) {
+  if (s_fullscreen_changed_callback)
+    s_fullscreen_changed_callback(fullscreen);
+  SaveRuntimeFrontendConfig(true, fullscreen, false, false);
+}
+void Host_ToggleStats() {
+  const bool enabled = !Config::Get(Config::GFX_SHOW_FPS);
+  Config::SetBase(Config::GFX_SHOW_FPS, enabled);
+  Config::SetBase(Config::GFX_SHOW_VPS, enabled);
+  Config::SetBase(Config::GFX_SHOW_SPEED, enabled);
+  Config::SetBase(Config::GFX_SHOW_INTERNAL_RESOLUTION, enabled);
+  if (s_stats_changed_callback)
+    s_stats_changed_callback(enabled);
+  SaveRuntimeFrontendConfig(false, false, true, enabled);
 }
 bool Host_TASInputHasFocus() { return false; }
 void Host_YieldToUI() {}
@@ -1324,6 +1369,13 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
                              "StaticRecomp runtime build; use DynamicPath"}};
   }
 
+  s_frontend_config_directory = impl->config.user_directory;
+  s_fullscreen_changed_callback = [impl_ptr = impl.get()](bool fullscreen) {
+    impl_ptr->config.fullscreen = fullscreen;
+  };
+  s_stats_changed_callback = [impl_ptr = impl.get()](bool show_stats) {
+    impl_ptr->config.show_stats = show_stats;
+  };
   s_runtime_active = true;
   s_platform = impl->platform.get();
   s_window_title = impl->title;
@@ -1358,6 +1410,9 @@ Runtime::~Runtime() {
     UICommon::Shutdown();
   std::lock_guard lock(s_runtime_mutex);
   s_platform = nullptr;
+  s_fullscreen_changed_callback = {};
+  s_stats_changed_callback = {};
+  s_frontend_config_directory.clear();
   s_window_title.clear();
   s_show_fps_in_title = true;
   s_runtime_active = false;
