@@ -3,6 +3,7 @@
 
 #include "AudioCommon/AudioCommon.h"
 #include "Common/Config/Config.h"
+#include "Common/FileUtil.h"
 #include "Common/HookableEvent.h"
 #include "Common/StringUtil.h"
 #include "Core/Boot/Boot.h"
@@ -27,6 +28,7 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/State.h"
 #include "Core/System.h"
+#include "DiscIO/RiivolutionPatcher.h"
 #include "DolphinNoGUI/Platform.h"
 #include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
@@ -220,6 +222,64 @@ void PublishColorsWidescreenHack(bool enabled) {
 #else
   setenv("COLORS_WIDESCREEN_HACK", value, 1);
 #endif
+}
+
+class ColorsSaveRedirectLoader final : public DiscIO::Riivolution::FileDataLoader {
+public:
+  explicit ColorsSaveRedirectLoader(std::string target_path)
+      : m_target_path(std::move(target_path)) {}
+
+  std::optional<u64> GetExternalFileSize(std::string_view) override {
+    return std::nullopt;
+  }
+  std::vector<u8> GetFileContents(std::string_view) override { return {}; }
+  std::vector<Node> GetFolderContents(std::string_view) override { return {}; }
+  DiscIO::BuilderContentSource
+  MakeContentSource(std::string_view, u64 external_offset, u64 external_size,
+                    u64 disc_offset) override {
+    return DiscIO::BuilderContentSource{disc_offset, external_size,
+                                        DiscIO::ContentFixedByte{}};
+  }
+  std::optional<std::string>
+  ResolveSavegameRedirectPath(std::string_view) override {
+    return m_target_path;
+  }
+
+private:
+  std::string m_target_path;
+};
+
+// Keep Sonic Colors saves in <user folder>/Save rather than the Dolphin NAND
+// title directory.  Routing through Dolphin's existing save-redirect support
+// keeps every IOS filesystem operation (including deletes and directory scans)
+// on the same host folder while preserving SNCE/SNCP/SNCJ title IDs.
+bool ConfigureColorsSaveRedirect(BootParameters* boot, const std::string &game_id,
+                                 const std::filesystem::path &user_directory) {
+  if (!boot || !moderngekko::IsSonicColorsDiscId(game_id))
+    return false;
+
+  std::string user_root = File::GetUserPath(D_USER_IDX);
+  if (user_root.empty())
+    user_root = PathToString(user_directory);
+  while (user_root.size() > 1 && user_root.back() == '/')
+    user_root.pop_back();
+  if (user_root.empty())
+    return false;
+
+  const std::string save_path =
+      user_root == "/" ? "/Save" : user_root + "/Save";
+  auto loader = std::make_shared<ColorsSaveRedirectLoader>(save_path);
+  DiscIO::Riivolution::Patch patch;
+  patch.m_id = "ColorsRecompSaveRedirect";
+  patch.m_file_data_loader = std::move(loader);
+  DiscIO::Riivolution::Savegame savegame;
+  savegame.m_external = "Save";
+  savegame.m_clone = true;
+  patch.m_savegame_patches.push_back(std::move(savegame));
+  boot->riivolution_patches.push_back(std::move(patch));
+  std::fprintf(stderr, "[save] redirecting game saves to %s\n",
+               save_path.c_str());
+  return true;
 }
 
 u32 ResolveIdlePc(const std::string &game_id) {
@@ -913,6 +973,9 @@ struct Runtime::Impl {
   bool ui_initialized = false;
   bool controllers_initialized = false;
   bool booted = false;
+  bool restore_fast_disc_speed = false;
+  bool fast_disc_speed_had_current = false;
+  bool fast_disc_speed_current = false;
   std::atomic<bool> running{false};
   RuntimeAutomationState automation_state;
   Common::EventHook present_hook;
@@ -1260,6 +1323,7 @@ RuntimeRunResult Runtime::Run() {
   m_impl->smoothed_field_seconds = COLORS_DT_NOMINAL_FRAME_SECONDS;
   m_impl->hle_virtual_ticks = 0;
   m_impl->delta_trace_counter = 0;
+  m_impl->restore_fast_disc_speed = false;
   if (m_impl->running.exchange(true))
     return {RuntimeExitReason::BootFailed,
             RuntimeError{RuntimeErrorCode::InvalidState,
@@ -1287,13 +1351,43 @@ RuntimeRunResult Runtime::Run() {
             RuntimeError{RuntimeErrorCode::BootFailed,
                          "Dolphin rejected the extracted disc"}};
   }
-  m_impl->state_hook =
-      Core::AddOnStateChangedCallback([this](Core::State state) {
+  const bool save_redirect = ConfigureColorsSaveRedirect(
+      boot.get(), m_impl->metadata.disc_id, m_impl->config.user_directory);
+  if (save_redirect) {
+    // BootManager enables fast disc speed for every boot with Riivolution
+    // patches.  Ours only carries the save redirect, so preserve the normal
+    // disc timing once the emulation thread starts.
+    const auto current_layer = Config::GetLayer(Config::LayerType::CurrentRun);
+    m_impl->fast_disc_speed_had_current =
+        current_layer &&
+        current_layer->Exists(Config::MAIN_FAST_DISC_SPEED.GetLocation());
+    m_impl->fast_disc_speed_current =
+        m_impl->fast_disc_speed_had_current &&
+        current_layer->Get(Config::MAIN_FAST_DISC_SPEED);
+    m_impl->restore_fast_disc_speed = true;
+  }
+  const auto restore_fast_disc_speed = [this] {
+    if (!m_impl->restore_fast_disc_speed)
+      return;
+    m_impl->restore_fast_disc_speed = false;
+    if (m_impl->fast_disc_speed_had_current) {
+      Config::SetCurrent(Config::MAIN_FAST_DISC_SPEED,
+                         m_impl->fast_disc_speed_current);
+    } else {
+      Config::DeleteKey(Config::LayerType::CurrentRun,
+                        Config::MAIN_FAST_DISC_SPEED);
+    }
+  };
+  m_impl->state_hook = Core::AddOnStateChangedCallback(
+      [this, restore_fast_disc_speed](Core::State state) {
+        if (state == Core::State::Starting)
+          restore_fast_disc_speed();
         if (state == Core::State::Uninitialized && m_impl->platform)
           m_impl->platform->Stop();
       });
   if (!BootManager::BootCore(Core::System::GetInstance(), std::move(boot),
                              m_impl->platform->GetWindowSystemInfo())) {
+    restore_fast_disc_speed();
     m_impl->running = false;
     return {RuntimeExitReason::BootFailed,
             RuntimeError{RuntimeErrorCode::BootFailed,
