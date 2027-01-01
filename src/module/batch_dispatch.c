@@ -4475,6 +4475,7 @@ static void colors_sdk_hle_init(void)
     colors_sdk_hle_add(0x805EC964u, colors_hle_render2d_805ec964);
     colors_sdk_hle_add(0x805C4540u, colors_hle_render2d_805c4540);
     colors_sdk_hle_add(0x805C4514u, colors_hle_render2d_805c4514);
+    colors_sdk_hle_add(0x8036ED10u, colors_hle_render2d_8036ed10);
   }
 }
 

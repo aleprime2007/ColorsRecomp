@@ -604,3 +604,56 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec964(
   render2d_widescreen_transform_ui_queue(cpu);
   return false;
 }
+
+// The UI-attached NW4R EF effects (result-screen hit sparkles and the wisp
+// gauge activation effect) are spawned in the OverFrame draw order.  That pass
+// replaces GX's projection with a fixed orthographic matrix (left/bottom zero,
+// right/top from the 640x480 UI screen) that maps UI pixel space directly to
+// the framebuffer, so unlike the queued UI, text and custom widgets it was not
+// following the centered 16:9 canvas transform.  Scale the orthographic
+// projection's screen axes at the GXSetProjection call from that pass
+// (0x800B4974 calls 0x8036ED10 at 0x800B49AC) so OverFrame particles stay
+// aligned and proportioned with the rest of the UI on non-16:9 surfaces.
+__attribute__((visibility("hidden"))) bool colors_hle_render2d_8036ed10(
+    CPUState* cpu)
+{
+  if (!colors_hle_render2d_widescreen_enabled())
+    return false;
+  if ((cpu->lr & ~3u) != 0x800B49B0u)
+    return false;
+  u8* matrix = colors_hle_guest_ptr(cpu, cpu->gpr[3], 64u);
+  if (!matrix)
+    return false;
+
+  float base_w = RENDER2D_UI_BASE_WIDTH;
+  float base_h = RENDER2D_UI_BASE_HEIGHT;
+  Render2DCanvasTransform transform;
+  render2d_widescreen_canvas_transform(cpu, &base_w, &base_h, &transform);
+  const float x_scale = transform.x_scale;
+  const float y_scale = transform.y_scale;
+  const float x_shift = transform.x_shift;
+  const float y_shift = transform.y_shift;
+  if (x_scale == 1.0f && y_scale == 1.0f &&
+      x_shift == 0.0f && y_shift == 0.0f)
+    return false;
+
+  // The transform maps framebuffer pixels to NDC as:
+  //   ndc' = scale * ndc + c
+  // with c derived from the centered shift.  Apply that row-wise to the
+  // orthographic projection matrix (row3=[0,0,0,1] for this projection).
+  const float c_x = x_scale + 2.0f * x_shift / base_w - 1.0f;
+  const float c_y = 1.0f - y_scale - 2.0f * y_shift / base_h;
+  float row3[4];
+  for (u32 i = 0; i < 4u; ++i)
+    row3[i] = render2d_load_f32(matrix + 48u + i * 4u);
+  for (u32 i = 0; i < 4u; ++i)
+  {
+    const u32 off_x = i * 4u;
+    const u32 off_y = 16u + i * 4u;
+    const float row0 = render2d_load_f32(matrix + off_x);
+    const float row1 = render2d_load_f32(matrix + off_y);
+    render2d_store_f32(matrix + off_x, x_scale * row0 + c_x * row3[i]);
+    render2d_store_f32(matrix + off_y, y_scale * row1 + c_y * row3[i]);
+  }
+  return false;
+}

@@ -24,4 +24,8 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec964(CPUState
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_805c4540(CPUState* cpu);
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_805c4514(CPUState* cpu);
 
+// GXSetProjection hook used to scale the NW4R EF OverFrame orthographic pass
+// with the same centered 16:9 UI canvas transform.
+__attribute__((visibility("hidden"))) bool colors_hle_render2d_8036ed10(CPUState* cpu);
+
 #endif
