@@ -268,13 +268,35 @@ bool ConfigureColorsSaveRedirect(BootParameters* boot, const std::string &game_i
 
   const std::string save_path =
       user_root == "/" ? "/Save" : user_root + "/Save";
+  const std::string user_prefix = user_root == "/" ? "" : user_root;
+
+  // The Wii NAND now lives in a temporary workspace, so migrate saves from
+  // the legacy user/Wii/title/.../data directory ourselves before redirecting
+  // the filesystem.
+  if (!File::IsDirectory(save_path)) {
+    File::CreateDirs(save_path);
+    if (game_id.size() >= 4) {
+      const auto *id_bytes =
+          reinterpret_cast<const unsigned char *>(game_id.data());
+      const u32 title_low = (static_cast<u32>(id_bytes[0]) << 24) |
+                            (static_cast<u32>(id_bytes[1]) << 16) |
+                            (static_cast<u32>(id_bytes[2]) << 8) |
+                            static_cast<u32>(id_bytes[3]);
+      const std::string legacy_save_path =
+          user_prefix + "/Wii/title/00010000/" +
+          fmt::format("{:08x}", title_low) + "/data";
+      if (File::IsDirectory(legacy_save_path))
+        File::Copy(legacy_save_path, save_path);
+    }
+  }
+
   auto loader = std::make_shared<ColorsSaveRedirectLoader>(save_path);
   DiscIO::Riivolution::Patch patch;
   patch.m_id = "ColorsRecompSaveRedirect";
   patch.m_file_data_loader = std::move(loader);
   DiscIO::Riivolution::Savegame savegame;
   savegame.m_external = "Save";
-  savegame.m_clone = true;
+  savegame.m_clone = false;
   patch.m_savegame_patches.push_back(std::move(savegame));
   boot->riivolution_patches.push_back(std::move(patch));
   std::fprintf(stderr, "[save] redirecting game saves to %s\n",
@@ -962,9 +984,15 @@ extern "C" unsigned long long colors_runtime_hle_virtual_ticks(void) {
 }
 
 struct Runtime::Impl {
+  ~Impl() {
+    if (!writable_temp_root.empty())
+      detail::CleanupRuntimeUserDataPaths(writable_temp_root);
+  }
+
   RuntimeConfig config;
   GameMetadata metadata;
   std::string title;
+  std::string writable_temp_root;
   std::unique_ptr<Platform> platform;
   std::unique_ptr<ModManager> mods;
   Common::EventHook state_hook;
@@ -999,6 +1027,31 @@ void SetExternalUICommon(bool external) {
 void SetBootSessionData(std::unique_ptr<BootSessionData> boot_session_data) {
   std::lock_guard lock(s_runtime_mutex);
   s_boot_session_data = std::move(boot_session_data);
+}
+
+std::string PrepareRuntimeUserDataPaths() {
+  std::string temp_root = File::CreateTempDir();
+  while (!temp_root.empty() && temp_root.back() == '/')
+    temp_root.pop_back();
+  if (temp_root.empty())
+    return {};
+  File::SetUserPath(D_WIIROOT_IDX, temp_root + "/Wii");
+  File::SetUserPath(D_BACKUP_IDX, temp_root + "/Backup");
+  File::SetUserPath(D_DUMP_IDX, temp_root + "/Dump");
+  File::SetUserPath(D_GCUSER_IDX, temp_root + "/GC");
+  return temp_root;
+}
+
+void ApplyRuntimeUserDataPaths(const std::string &temp_root) {
+  if (temp_root.empty())
+    return;
+  Config::SetCurrent(Config::MAIN_FS_PATH, temp_root + "/Wii");
+  Config::SetCurrent(Config::MAIN_DUMP_PATH, temp_root + "/Dump");
+}
+
+void CleanupRuntimeUserDataPaths(const std::string &temp_root) {
+  if (!temp_root.empty())
+    File::DeleteDirRecursively(temp_root);
 }
 } // namespace detail
 
@@ -1087,8 +1140,10 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
 
   if (!s_external_ui_common) {
     UICommon::SetUserDirectory(impl->config.user_directory.string());
+    impl->writable_temp_root = detail::PrepareRuntimeUserDataPaths();
     UICommon::Init();
     impl->ui_initialized = true;
+    detail::ApplyRuntimeUserDataPaths(impl->writable_temp_root);
   }
   Config::SetBase(Config::MAIN_FULLSCREEN, impl->config.fullscreen);
   // DolphinNoGUI's fullscreen modes (including the Win32 WS_POPUP window) are

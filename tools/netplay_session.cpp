@@ -509,7 +509,13 @@ int RunNetplayLobby(RuntimeConfig runtime_config, ConfigResult frontend_config,
 
   std::cerr << "netplay: initializing Dolphin services\n";
   UICommon::SetUserDirectory(runtime_config.user_directory.string());
+  struct ScopedUserDataPaths {
+    std::string root;
+    ~ScopedUserDataPaths() { detail::CleanupRuntimeUserDataPaths(root); }
+  };
+  ScopedUserDataPaths user_data_paths{detail::PrepareRuntimeUserDataPaths()};
   UICommon::Init();
+  detail::ApplyRuntimeUserDataPaths(user_data_paths.root);
   detail::SetExternalUICommon(true);
 
   Config::SetBase(Config::MAIN_CPU_THREAD, true);
