@@ -13,13 +13,15 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_80138280(CPUState
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_802defb4(CPUState* cpu);
 
 // Widescreen UI/HUD hooks for the queued quad renderer at 0x805EC784 /
-// 0x805EC964.  They are only registered when the runtime enables the
-// widescreen hack, and rewrite queued quad positions in place before the
-// guest flushes them.
+// 0x805EC964 and the text glyph quad renderer at 0x805C4540.  They are only
+// registered when the runtime enables the widescreen hack, and rewrite quad
+// positions in place before the guest draws them.
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_widescreen_enabled(void);
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec60c(CPUState* cpu);
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec854(CPUState* cpu);
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec784(CPUState* cpu);
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec964(CPUState* cpu);
+__attribute__((visibility("hidden"))) bool colors_hle_render2d_805c4540(CPUState* cpu);
+__attribute__((visibility("hidden"))) bool colors_hle_render2d_805c4514(CPUState* cpu);
 
 #endif

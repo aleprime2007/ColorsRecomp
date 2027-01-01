@@ -36,6 +36,36 @@ static inline void render2d_store_be32(u8* p, u32 v)
   p[3] = (u8)v;
 }
 
+#define RENDER2D_UI_SCREEN_ADDR 0x80851260u
+#define RENDER2D_UI_BASE_WIDTH 640.0f
+#define RENDER2D_UI_BASE_HEIGHT 480.0f
+
+typedef struct
+{
+  float x_scale;
+  float y_scale;
+  float x_shift;
+  float y_shift;
+} Render2DCanvasTransform;
+
+static inline float render2d_load_f32(const u8* p)
+{
+  const u32 u = render2d_load_be32(p);
+  float f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+static inline void render2d_store_f32(u8* p, float f)
+{
+  u32 u;
+  memcpy(&u, &f, sizeof(u));
+  render2d_store_be32(p, u);
+}
+
+static void render2d_widescreen_transform_ui_widget(
+    CPUState* ctx, u8* data, u32 prim_idx, u32 fmt, u32 count);
+
 typedef struct
 {
   CPUState* ctx;
@@ -124,9 +154,12 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_8011cea8(
   const u64 bytes = (u64)count * stride;
   if (bytes > 0xFFFFFFFFull)
     return false;
-  const u8* data = colors_hle_guest_ptr(ctx, ctx->gpr[5], (u32)bytes);
+  u8* data = colors_hle_guest_ptr(ctx, ctx->gpr[5], (u32)bytes);
   if (count != 0u && !data)
     return false;
+
+  if (count != 0u)
+    render2d_widescreen_transform_ui_widget(ctx, data, prim_idx, fmt, count);
 
   ColorsRender2DBuffer b;
   b.ctx = ctx;
@@ -257,30 +290,68 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_802defb4(
 // This preserves the guest GX state synchronisation, vertex cache handling
 // and exact cycle cost, including the dirty-shadow fallback path.
 
-#define RENDER2D_UI_SCREEN_ADDR 0x80851260u
 #define RENDER2D_UI_QUEUE_ADDR 0x808512E0u
 #define RENDER2D_UI_COUNT_ADDR 0x80853AE0u
 #define RENDER2D_UI_MAX_QUADS 128u
 #define RENDER2D_UI_QUAD_BYTES 80u
 #define RENDER2D_UI_VERTEX_BYTES 20u
-#define RENDER2D_UI_BASE_WIDTH 640.0f
-#define RENDER2D_UI_BASE_HEIGHT 480.0f
 
 static int render2d_ui_queue_transformed;
 
-static inline float render2d_load_f32(const u8* p)
+static void render2d_widescreen_canvas_transform(
+    CPUState* ctx, float* base_w_out, float* base_h_out,
+    Render2DCanvasTransform* out)
 {
-  const u32 u = render2d_load_be32(p);
-  float f;
-  memcpy(&f, &u, sizeof(f));
-  return f;
-}
+  float base_w = RENDER2D_UI_BASE_WIDTH;
+  float base_h = RENDER2D_UI_BASE_HEIGHT;
+  const u8* screenp = colors_hle_guest_ptr(ctx, RENDER2D_UI_SCREEN_ADDR, 8u);
+  if (screenp)
+  {
+    const float w = render2d_load_f32(screenp + 0u);
+    const float h = render2d_load_f32(screenp + 4u);
+    if (w > 1.0f && w < 10000.0f && h > 1.0f && h < 10000.0f)
+    {
+      base_w = w;
+      base_h = h;
+    }
+  }
+  if (base_w_out)
+    *base_w_out = base_w;
+  if (base_h_out)
+    *base_h_out = base_h;
 
-static inline void render2d_store_f32(u8* p, float f)
-{
-  u32 u;
-  memcpy(&u, &f, sizeof(u));
-  render2d_store_be32(p, u);
+  const float target_aspect = 16.0f / 9.0f;
+  float aspect = target_aspect;
+  u32 screen_w = 0u, screen_h = 0u;
+  if (colors_hle_screen_size(&screen_w, &screen_h) && screen_w != 0u &&
+      screen_h != 0u)
+    aspect = (float)screen_w / (float)screen_h;
+
+  float x_scale = 1.0f;
+  float y_scale = 1.0f;
+  float x_shift = 0.0f;
+  float y_shift = 0.0f;
+  if (aspect <= target_aspect)
+  {
+    // Fit the 16:9 canvas to the screen width; center it vertically.
+    y_scale = aspect / target_aspect;
+    y_shift = base_h * (1.0f - y_scale) * 0.5f;
+  }
+  else
+  {
+    // Fit the 16:9 canvas to the screen height; center it horizontally.
+    x_scale = target_aspect / aspect;
+    x_shift = base_w * (1.0f - x_scale) * 0.5f;
+  }
+  if (!(x_scale > 0.05f && x_scale < 20.0f))
+    x_scale = 1.0f;
+  if (!(y_scale > 0.05f && y_scale < 20.0f))
+    y_scale = 1.0f;
+
+  out->x_scale = x_scale;
+  out->y_scale = y_scale;
+  out->x_shift = x_shift;
+  out->y_shift = y_shift;
 }
 
 static bool render2d_env_disabled(const char* name)
@@ -329,48 +400,12 @@ static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
   // transform struct (width at +0, height at +4).
   float base_w = RENDER2D_UI_BASE_WIDTH;
   float base_h = RENDER2D_UI_BASE_HEIGHT;
-  const u8* screenp = colors_hle_guest_ptr(ctx, RENDER2D_UI_SCREEN_ADDR, 8u);
-  if (screenp)
-  {
-    const float w = render2d_load_f32(screenp + 0u);
-    const float h = render2d_load_f32(screenp + 4u);
-    if (w > 1.0f && w < 10000.0f && h > 1.0f && h < 10000.0f)
-    {
-      base_w = w;
-      base_h = h;
-    }
-  }
-
-  // Change the 4:3 UI canvas aspect ratio to 16:9, then scale that 16:9 canvas
-  // uniformly to fit and center in the actual output screen.  In framebuffer
-  // coordinates the presentation stretch supplies the width scaling.
-  const float target_aspect = 16.0f / 9.0f;
-  float aspect = target_aspect;
-  u32 screen_w = 0u, screen_h = 0u;
-  if (colors_hle_screen_size(&screen_w, &screen_h) && screen_w != 0u &&
-      screen_h != 0u)
-    aspect = (float)screen_w / (float)screen_h;
-
-  float x_scale = 1.0f;
-  float y_scale = 1.0f;
-  float x_shift = 0.0f;
-  float y_shift = 0.0f;
-  if (aspect <= target_aspect)
-  {
-    // Fit the 16:9 canvas to the screen width; center it vertically.
-    y_scale = aspect / target_aspect;
-    y_shift = base_h * (1.0f - y_scale) * 0.5f;
-  }
-  else
-  {
-    // Fit the 16:9 canvas to the screen height; center it horizontally.
-    x_scale = target_aspect / aspect;
-    x_shift = base_w * (1.0f - x_scale) * 0.5f;
-  }
-  if (!(x_scale > 0.05f && x_scale < 20.0f))
-    x_scale = 1.0f;
-  if (!(y_scale > 0.05f && y_scale < 20.0f))
-    y_scale = 1.0f;
+  Render2DCanvasTransform transform;
+  render2d_widescreen_canvas_transform(ctx, &base_w, &base_h, &transform);
+  const float x_scale = transform.x_scale;
+  const float y_scale = transform.y_scale;
+  const float x_shift = transform.x_shift;
+  const float y_shift = transform.y_shift;
 
   float min_x = 1.0e30f;
   float max_x = -1.0e30f;
@@ -416,6 +451,130 @@ static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
   }
   render2d_ui_queue_transformed = 1;
 }
+// The game's UI layout also draws certain custom image widgets (for example
+// the save-file character/Mii picture) as immediate-mode vertex arrays through
+// 0x8011CEA8 rather than through the global UI quad queue.  Apply the same
+// centered 16:9 canvas transform to the four full-float vertices emitted by
+// those UI layout helpers.
+static bool render2d_is_ui_widget_call_site(u32 lr)
+{
+  switch (lr & ~3u)
+  {
+  case 0x8019CAF8u:
+  case 0x8023DCE8u:
+  case 0x80281218u:
+  case 0x802CC314u:
+  case 0x802F0094u:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static void render2d_widescreen_transform_ui_widget(
+    CPUState* ctx, u8* data, u32 prim_idx, u32 fmt, u32 count)
+{
+  if (!colors_hle_render2d_widescreen_enabled())
+    return;
+  // fmt 4 is the full-float position/color/texture vertex layout used by the
+  // UI layout image helpers; they draw one triangle-strip quad.
+  if (prim_idx != 1u || fmt != 4u || count != 4u)
+    return;
+  if (!render2d_is_ui_widget_call_site(ctx->lr))
+    return;
+
+  Render2DCanvasTransform transform;
+  render2d_widescreen_canvas_transform(ctx, NULL, NULL, &transform);
+  for (u32 i = 0; i < count; ++i)
+  {
+    u8* v = data + i * 24u;
+    const float x = render2d_load_f32(v);
+    const float y = render2d_load_f32(v + 4u);
+    render2d_store_f32(v, x * transform.x_scale + transform.x_shift);
+    render2d_store_f32(v + 4u, y * transform.y_scale + transform.y_shift);
+  }
+}
+
+// Text glyphs are drawn one quad at a time by 0x805C4540, which reads the
+// writer's scale fields at +36/+40 to size the glyph and receives its top-left
+// position in f1/f2.  Scale the position and temporarily scale those fields so
+// the glyph quad matches the rest of the UI canvas; restore them right after
+// the call returns (at 0x805C4514) so text layout measurements stay unchanged.
+static struct
+{
+  u8* scale_ptr;
+  u32 orig_scale_x;
+  u32 orig_scale_y;
+  int pending;
+} render2d_text_scale_restore;
+
+static void render2d_restore_text_scale(void)
+{
+  if (render2d_text_scale_restore.pending &&
+      render2d_text_scale_restore.scale_ptr)
+  {
+    render2d_store_be32(render2d_text_scale_restore.scale_ptr + 0u,
+                        render2d_text_scale_restore.orig_scale_x);
+    render2d_store_be32(render2d_text_scale_restore.scale_ptr + 4u,
+                        render2d_text_scale_restore.orig_scale_y);
+  }
+  render2d_text_scale_restore.pending = 0;
+  render2d_text_scale_restore.scale_ptr = NULL;
+}
+
+static inline float render2d_fpr_f32(CPUState* ctx, u8 reg)
+{
+  const u32 bits = colors_hle_fpr_f32_bits(ctx, reg);
+  float f;
+  memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+static inline void render2d_set_fpr_f32(CPUState* ctx, u8 reg, float f)
+{
+  ctx->fpr[reg] = (f64)f;
+  ctx->ps1[reg] = (f64)f;
+}
+
+__attribute__((visibility("hidden"))) bool colors_hle_render2d_805c4540(
+    CPUState* cpu)
+{
+  render2d_restore_text_scale();
+  if (!colors_hle_render2d_widescreen_enabled())
+    return false;
+
+  Render2DCanvasTransform transform;
+  render2d_widescreen_canvas_transform(cpu, NULL, NULL, &transform);
+  const float x = render2d_fpr_f32(cpu, 1u);
+  const float y = render2d_fpr_f32(cpu, 2u);
+  render2d_set_fpr_f32(cpu, 1u, x * transform.x_scale + transform.x_shift);
+  render2d_set_fpr_f32(cpu, 2u, y * transform.y_scale + transform.y_shift);
+
+  u8* fields = colors_hle_guest_ptr(cpu, cpu->gpr[3] + 36u, 8u);
+  if (fields)
+  {
+    const u32 sx = render2d_load_be32(fields + 0u);
+    const u32 sy = render2d_load_be32(fields + 4u);
+    render2d_store_f32(fields + 0u,
+                       render2d_load_f32(fields + 0u) * transform.x_scale);
+    render2d_store_f32(fields + 4u,
+                       render2d_load_f32(fields + 4u) * transform.y_scale);
+    render2d_text_scale_restore.scale_ptr = fields;
+    render2d_text_scale_restore.orig_scale_x = sx;
+    render2d_text_scale_restore.orig_scale_y = sy;
+    render2d_text_scale_restore.pending = 1;
+  }
+  return false;
+}
+
+__attribute__((visibility("hidden"))) bool colors_hle_render2d_805c4514(
+    CPUState* cpu)
+{
+  (void)cpu;
+  render2d_restore_text_scale();
+  return false;
+}
+
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec60c(
     CPUState* cpu)
 {
