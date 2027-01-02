@@ -74,6 +74,8 @@ struct RuntimeConfig
   bool headless = false;
   bool fullscreen = false;
   bool vsync = true;
+  int window_width = 0;
+  int window_height = 0;
   bool enable_60fps = true;
   bool allow_interpreter = false;
   bool show_stats = false;

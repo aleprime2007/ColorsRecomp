@@ -214,14 +214,14 @@ ConfigResult LoadConfig(const fs::path &user_directory,
       const auto result =
           std::from_chars(raw_value.data(), raw_value.data() + raw_value.size(), parsed);
       if (result.ec != std::errc{} || result.ptr != raw_value.data() + raw_value.size())
-        return {.error = "width must be a positive integer"};
+        return {.error = "width must be a non-negative integer"};
       config.width = static_cast<int>(parsed);
     } else if (key == "height") {
       unsigned int parsed = 0;
       const auto result =
           std::from_chars(raw_value.data(), raw_value.data() + raw_value.size(), parsed);
       if (result.ec != std::errc{} || result.ptr != raw_value.data() + raw_value.size())
-        return {.error = "height must be a positive integer"};
+        return {.error = "height must be a non-negative integer"};
       config.height = static_cast<int>(parsed);
     } else if (key == "resolution_scale") {
       if (!ParseResolutionScale(raw_value, &config.resolution_scale))
@@ -380,8 +380,8 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
   file << "# Colors Recompiled settings\n"
           "\n[Video]\n"
           "backend=" << graphics_backend << '\n'
-          << "width=" << config.width << '\n'
-          << "height=" << config.height << '\n'
+       << "width=" << config.width << '\n'
+       << "height=" << config.height << '\n'
        << "resolution_scale=" << FormatFloat(config.resolution_scale, 2) << '\n'
        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
        << "vsync=" << (config.vsync ? "true" : "false") << '\n'

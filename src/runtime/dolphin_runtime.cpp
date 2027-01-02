@@ -83,6 +83,7 @@ bool s_show_fps_in_title = true;
 bool s_external_ui_common = false;
 std::unique_ptr<BootSessionData> s_boot_session_data;
 std::filesystem::path s_frontend_config_directory;
+std::mutex s_frontend_config_mutex;
 std::function<void(bool)> s_fullscreen_changed_callback;
 std::function<void(bool)> s_stats_changed_callback;
 std::atomic<unsigned long long> s_hle_virtual_ticks{0};
@@ -92,6 +93,7 @@ bool SaveRuntimeFrontendConfig(bool update_fullscreen, bool fullscreen,
                                bool update_stats, bool show_stats) {
   if (s_frontend_config_directory.empty())
     return false;
+  std::scoped_lock lock(s_frontend_config_mutex);
   auto config =
       moderngekko::frontend::LoadConfig(s_frontend_config_directory, true);
   if (!config) {
@@ -107,6 +109,28 @@ bool SaveRuntimeFrontendConfig(bool update_fullscreen, bool fullscreen,
   if (!moderngekko::frontend::SaveConfig(s_frontend_config_directory, config,
                                          &error)) {
     std::fprintf(stderr, "[config] could not save config.ini: %s\n",
+                 error.c_str());
+    return false;
+  }
+  return true;
+}
+
+bool SaveRuntimeWindowSize(int width, int height) {
+  if (s_frontend_config_directory.empty() || width <= 0 || height <= 0)
+    return false;
+  std::scoped_lock lock(s_frontend_config_mutex);
+  auto config =
+      moderngekko::frontend::LoadConfig(s_frontend_config_directory, true);
+  if (!config)
+    return false;
+  if (config.width == width && config.height == height)
+    return true;
+  config.width = width;
+  config.height = height;
+  std::string error;
+  if (!moderngekko::frontend::SaveConfig(s_frontend_config_directory, config,
+                                         &error)) {
+    std::fprintf(stderr, "[config] could not save window size: %s\n",
                  error.c_str());
     return false;
   }
@@ -626,28 +650,7 @@ void Host_UpdateTitle(const std::string &) {
 void Host_UpdateDisasmDialog() {}
 void Host_JitCacheInvalidation() {}
 void Host_JitProfileDataWiped() {}
-void Host_RequestRenderWindowSize(int width, int height)
-{
-  // Remember the last reported window size so the config file is only updated
-  // when the size actually changes.  Present.cpp already deduplicates calls,
-  // but this guards against duplicate writes from other callers.
-  static int s_last_width = 0;
-  static int s_last_height = 0;
-  if (width == s_last_width && height == s_last_height)
-    return;
-  s_last_width = width;
-  s_last_height = height;
-  if (s_frontend_config_directory.empty())
-    return;
-  auto config = moderngekko::frontend::LoadConfig(s_frontend_config_directory, true);
-  if (!config)
-    return;
-  config.width = width;
-  config.height = height;
-  std::string error;
-  if (!moderngekko::frontend::SaveConfig(s_frontend_config_directory, config, &error))
-    std::fprintf(stderr, "[config] could not save window size: %s\n", error.c_str());
-}
+void Host_RequestRenderWindowSize(int, int) {}
 bool Host_RendererHasFocus() {
   return !s_platform || s_platform->IsWindowFocused();
 }
@@ -1074,6 +1077,12 @@ struct Runtime::Impl {
   bool restore_fast_disc_speed = false;
   bool fast_disc_speed_had_current = false;
   bool fast_disc_speed_current = false;
+  int last_present_width = 0;
+  int last_present_height = 0;
+  int pending_window_width = 0;
+  int pending_window_height = 0;
+  std::chrono::steady_clock::time_point pending_window_size_since{};
+  bool window_size_pending = false;
   std::atomic<bool> running{false};
   RuntimeAutomationState automation_state;
   Common::EventHook present_hook;
@@ -1223,6 +1232,11 @@ RuntimeCreateResult Runtime::Create(RuntimeConfig config) {
   // some Windows Vulkan drivers).
   Config::SetBase(Config::GFX_BORDERLESS_FULLSCREEN, true);
   Config::SetBase(Config::GFX_VSYNC, impl->config.vsync);
+  if (impl->config.window_width > 0 && impl->config.window_height > 0)
+  {
+    Config::SetBase(Config::MAIN_RENDER_WINDOW_WIDTH, impl->config.window_width);
+    Config::SetBase(Config::MAIN_RENDER_WINDOW_HEIGHT, impl->config.window_height);
+  }
   if (widescreen_hack) {
     Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::Stretch);
     Config::SetBase(Config::GFX_WIDESCREEN_HACK, true);
@@ -1676,8 +1690,38 @@ RuntimeRunResult Runtime::Run() {
           const int width = g_presenter->GetBackbufferWidth();
           const int height = g_presenter->GetBackbufferHeight();
           if (width > 0 && height > 0)
+          {
             colors_runtime_update_screen_size(static_cast<unsigned int>(width),
                                               static_cast<unsigned int>(height));
+            const bool fullscreen =
+                m_impl->platform && m_impl->platform->IsWindowFullscreen();
+            if (fullscreen)
+            {
+              m_impl->window_size_pending = false;
+              m_impl->last_present_width = width;
+              m_impl->last_present_height = height;
+            }
+            else if (width != m_impl->last_present_width ||
+                     height != m_impl->last_present_height)
+            {
+              m_impl->last_present_width = width;
+              m_impl->last_present_height = height;
+              m_impl->pending_window_width = width;
+              m_impl->pending_window_height = height;
+              m_impl->pending_window_size_since =
+                  std::chrono::steady_clock::now();
+              m_impl->window_size_pending = true;
+            }
+            else if (m_impl->window_size_pending &&
+                     std::chrono::steady_clock::now() -
+                             m_impl->pending_window_size_since >=
+                         std::chrono::milliseconds(250))
+            {
+              m_impl->window_size_pending = false;
+              SaveRuntimeWindowSize(m_impl->pending_window_width,
+                                    m_impl->pending_window_height);
+            }
+          }
         }
       });
   if (!m_impl->config.automation.directory.empty()) {
@@ -1697,6 +1741,12 @@ RuntimeRunResult Runtime::Run() {
     });
   }
   m_impl->platform->MainLoop();
+  if (m_impl->window_size_pending)
+  {
+    m_impl->window_size_pending = false;
+    SaveRuntimeWindowSize(m_impl->pending_window_width,
+                          m_impl->pending_window_height);
+  }
   m_impl->cheat_hook = {};
   s_hle_virtual_ticks.store(0, std::memory_order_release);
   s_hle_virtual_anchor_ns.store(0, std::memory_order_release);

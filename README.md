@@ -104,8 +104,8 @@ The configuration file lives at `<user directory>/config.ini`. Missing files are
 | Section | Key | Default | Description |
 | --- | --- | --- | --- |
 | `[Video]` | `graphics_backend` | `Vulkan` on Linux; `Direct3D` on Windows; `Metal` on Apple silicon; `OpenGL` on Intel macOS | Graphics backend. Accepts `Vulkan`, `OpenGL`/`OGL`, and platform-specific `Direct3D`/`D3D`, `Direct3D12`/`D3D12`, or `Metal`.  |
-| `[Video]` | `width` | `0` | Window width in pixels. Saved automatically when the window is resized. `0` lets the runtime choose the default size. |
-| `[Video]` | `height` | `0` | Window height in pixels. Saved automatically when the window is resized. `0` lets the runtime choose the default size. |
+| `[Video]` | `width` | `0` | Window width in pixels. Saved automatically when window resizing ends. `0` lets the runtime choose the default size. |
+| `[Video]` | `height` | `0` | Window height in pixels. Saved automatically when window resizing ends. `0` lets the runtime choose the default size. |
 | `[Video]` | `resolution_scale` | `1` | Internal resolution multiplier from `0.5` to `2.0`; accepts fractions (`0.8`) or percentages (`80%`). |
 | `[Video]` | `fullscreen` | `true` | Open the game in fullscreen at startup. |
 | `[Video]` | `vsync` | `true` | Enable vertical synchronization. |
