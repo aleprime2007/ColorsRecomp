@@ -6,9 +6,9 @@ Colors Recompiled is a project that aims to port the original **Sonic Colors** f
 
 ## Installation
 
-### Step 1: Dump the game
+### Step 1: Ripping the game
 
-To install the game you must dump your own copy of Sonic Colors from a Nintendo Wii or using a Hitachi's BluRay Drive connected to a PC. Check the [Dolphin's Ripping Games Guide](https://dolphin-emu.org/docs/guides/ripping-games/) and follow the steps.
+To install the game you must extract your own copy of Sonic Colors from a Nintendo Wii or extract it directly using a PC. Check the [Dolphin's Ripping Games Guide](https://dolphin-emu.org/docs/guides/ripping-games/) and follow the steps.
 
 #### Compatible versions
 
@@ -93,7 +93,6 @@ All paths below are relative to the ColorsRecomp user directory (`%APPDATA%\Colo
 | Default game pointer | `%APPDATA%\ColorsRecomp\default-game.txt` | `~/.local/share/ColorsRecomp/default-game.txt` | Optional path to the installed game root, written by the installer and used when `--game` is not given. |
 | Game saves | `%APPDATA%\ColorsRecomp\Save` | `~/.local/share/ColorsRecomp/Save` | Sonic Colors save data. Legacy saves are migrated here automatically. |
 | Screenshots | `%APPDATA%\ColorsRecomp\ScreenShots` | `~/.local/share/ColorsRecomp/ScreenShots` | In-game screenshots (`F10`), saved as timestamped PNG files. |
-| Save states | `%APPDATA%\ColorsRecomp\StateSaves` | `~/.local/share/ColorsRecomp/StateSaves` | Save states managed by the runtime and launcher. |
 | Graphics mods | `%APPDATA%\ColorsRecomp\Load\GraphicMods` | `~/.local/share/ColorsRecomp/Load/GraphicMods` | Dolphin graphics mod JSON files, searched recursively. |
 | Custom textures | `%APPDATA%\ColorsRecomp\Load\Textures` | `~/.local/share/ColorsRecomp/Load/Textures` | Custom/HD textures, searched recursively; generated dynamic input textures are also placed here. |
 | Dynamic input textures | `%APPDATA%\ColorsRecomp\Load\DynamicInputTextures` | `~/.local/share/ColorsRecomp/Load/DynamicInputTextures` | Dolphin dynamic input texture packs (controller button prompts), searched recursively. |
@@ -116,32 +115,28 @@ The configuration file lives at `<user directory>/config.ini`. Missing files are
 | `[Input]` | `controller1`–`controller4` | *(empty)* | SDL controller device names for players 1–4. The legacy `controller` key is also accepted for a single controller. |
 | `[Debug]` | `show_stats` | `false` | Show the performance statistics overlay (also toggled in-game with `F12`). |
 | `[Debug]` | `show_fps_in_title` | `false` | Show the current FPS in the window title. |
-| `[Netplay]` | `nickname` | `Player` | Netplay player name (1–30 characters). |
-| `[Netplay]` | `address` | `127.0.0.1` | Netplay host address (IPv4 address or hostname). |
-| `[Netplay]` | `port` | `2626` | Netplay port (`1`–`65535`). |
-| `[Netplay]` | `buffer` | `auto` | Netplay input buffer: `auto` or a frame count from `1` to `20`. |
 
 ## Keyboard Bindings
 
 | GameCube Controller | Keyboard |
-| --- | -- |
-| Button A                    | X         |
-| Button B                     | Z          |
-| Button X                      | C           |
-| Button Y                        | V            |
-| Button Z                                | D             |
-| Left Joystick Up                                        | Arrow Up              |
-| Left Joystick Down                                                        | Arrow Down                      |
-| Left Joystick Left                                                                          | Arrow Left                                |
-| Left Joystick Right                                                                                            | Arrow Light                                          |
+| --- | --- |
+| Button A | X |
+| Button B | Z |
+| Button X | C |
+| Button Y | V |
+| Button Z | D |
+| Left Joystick Up | Arrow Up |
+| Left Joystick Down | Arrow Down |
+| Left Joystick Left | Arrow Left |
+| Left Joystick Right | Arrow Light |
 
 ## Hotkeys
 
 | Key | Action |
-| --- | -|
-| F10    | Take ScreenShot       |
-| F11       | Toggle Fullscreen                      |
-| F12          | Show/Hide Stats                                       |
+| --- | --- |
+| F10 | Take ScreenShot |
+| F11 | Toggle Fullscreen |
+| F12 | Show/Hide Stats |
 
 ## Building
 
