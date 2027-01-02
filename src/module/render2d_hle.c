@@ -281,9 +281,12 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_802defb4(
 // We rewrite queued quad positions into the 640x480 framebuffer coordinate
 // system as a centered 16:9 UI canvas: the 4:3 design is stretched horizontally
 // to the 16:9 layout width, then that 16:9 canvas is scaled uniformly to fit
-// and centered on the actual output screen:
+// the actual output screen:
 //   * on a 16:9 display the stretched UI fills the frame;
-//   * on other aspects the 16:9 UI layout is centered with matching aspect;
+//   * on wider aspects the 16:9 UI layout is centered horizontally;
+//   * on narrower aspects the top and bottom UI bands stay anchored to their
+//     screen edges (with the same 16:9 element scaling) while the middle
+//     band fills the remaining space;
 //   * full-screen backgrounds keep covering the whole frame.
 //
 // The hook mutates the queued quads and lets the guest renderer emit them.
@@ -295,6 +298,7 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_802defb4(
 #define RENDER2D_UI_MAX_QUADS 128u
 #define RENDER2D_UI_QUAD_BYTES 80u
 #define RENDER2D_UI_VERTEX_BYTES 20u
+#define RENDER2D_UI_EDGE_BAND 0.30f
 
 static int render2d_ui_queue_transformed;
 
@@ -367,6 +371,42 @@ static void render2d_widescreen_canvas_transform(
   out->y_scale = y_scale;
   out->x_shift = x_shift;
   out->y_shift = y_shift;
+}
+
+// On aspects narrower than 16:9 the centered canvas shrink would pull UI/HUD
+// rows away from the top and bottom edges.  Keep the top and bottom 30% bands
+// anchored to their respective edges with the original 16:9 vertical scale s,
+// and distribute the remaining height across the central band.  The mapping
+// stays continuous, so multi-piece panels remain connected; slope_out reports
+// the local vertical scale so text glyphs keep matching the layout.
+static float render2d_widescreen_transform_y(
+    const Render2DCanvasTransform* transform, float base_h, float y,
+    float* slope_out)
+{
+  const float s = transform->y_scale;
+  if (!(s < 0.9999f) || base_h <= 1.0f)
+  {
+    if (slope_out)
+      *slope_out = transform->y_scale;
+    return y * transform->y_scale + transform->y_shift;
+  }
+  const float band = base_h * RENDER2D_UI_EDGE_BAND;
+  const float m = (base_h - 2.0f * band * s) / (base_h - 2.0f * band);
+  if (y <= band)
+  {
+    if (slope_out)
+      *slope_out = s;
+    return y * s;
+  }
+  if (y >= base_h - band)
+  {
+    if (slope_out)
+      *slope_out = s;
+    return base_h + (y - base_h) * s;
+  }
+  if (slope_out)
+    *slope_out = m;
+  return band * s + (y - band) * m;
 }
 
 static bool render2d_env_disabled(const char* name)
@@ -452,7 +492,9 @@ static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
       const float x = render2d_load_f32(p);
       const float y = render2d_load_f32(p + 4u);
       const float new_x = full_frame ? x : x * x_scale + x_shift;
-      const float new_y = full_frame ? y : y * y_scale + y_shift;
+      const float new_y = full_frame
+                              ? y
+                              : render2d_widescreen_transform_y(&transform, base_h, y, NULL);
       render2d_store_f32(p, new_x);
       render2d_store_f32(p + 4u, new_y);
     }
@@ -523,7 +565,8 @@ static void render2d_widescreen_transform_ui_widget(
     const float x = render2d_load_f32(v);
     const float y = render2d_load_f32(v + 4u);
     render2d_store_f32(v, x * transform.x_scale + transform.x_shift);
-    render2d_store_f32(v + 4u, y * transform.y_scale + transform.y_shift);
+    render2d_store_f32(v + 4u,
+                       render2d_widescreen_transform_y(&transform, base_h, y, NULL));
   }
 }
 
@@ -575,12 +618,16 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_805c4540(
   if (!colors_hle_render2d_widescreen_enabled())
     return false;
 
+  float base_h = RENDER2D_UI_BASE_HEIGHT;
   Render2DCanvasTransform transform;
-  render2d_widescreen_canvas_transform(cpu, NULL, NULL, &transform);
+  render2d_widescreen_canvas_transform(cpu, NULL, &base_h, &transform);
   const float x = render2d_fpr_f32(cpu, 1u);
   const float y = render2d_fpr_f32(cpu, 2u);
+  float y_slope = 1.0f;
+  const float new_y =
+      render2d_widescreen_transform_y(&transform, base_h, y, &y_slope);
   render2d_set_fpr_f32(cpu, 1u, x * transform.x_scale + transform.x_shift);
-  render2d_set_fpr_f32(cpu, 2u, y * transform.y_scale + transform.y_shift);
+  render2d_set_fpr_f32(cpu, 2u, new_y);
 
   u8* fields = colors_hle_guest_ptr(cpu, cpu->gpr[3] + 36u, 8u);
   if (fields)
@@ -590,7 +637,7 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_805c4540(
     render2d_store_f32(fields + 0u,
                        render2d_load_f32(fields + 0u) * transform.x_scale);
     render2d_store_f32(fields + 4u,
-                       render2d_load_f32(fields + 4u) * transform.y_scale);
+                       render2d_load_f32(fields + 4u) * y_slope);
     render2d_text_scale_restore.scale_ptr = fields;
     render2d_text_scale_restore.orig_scale_x = sx;
     render2d_text_scale_restore.orig_scale_y = sy;
@@ -681,12 +728,23 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_8036ed10(
   Render2DCanvasTransform transform;
   render2d_widescreen_canvas_transform(cpu, &base_w, &base_h, &transform);
   const float x_scale = transform.x_scale;
-  const float y_scale = transform.y_scale;
+  float y_scale = transform.y_scale;
   const float x_shift = transform.x_shift;
-  const float y_shift = transform.y_shift;
+  float y_shift = transform.y_shift;
   if (x_scale == 1.0f && y_scale == 1.0f &&
       x_shift == 0.0f && y_shift == 0.0f)
     return false;
+
+  // The OverFrame effect pass is tied to the 2D UI layout, which uses the
+  // piecewise edge-anchored vertical warp on narrower aspects.  GX only
+  // accepts one affine projection, so use a centered affine fit of that warp
+  // to keep particles aligned with the HUD.  Loading-scene cameras and SFD
+  // movie playback keep the centered 16:9 canvas transform.
+  if (overframe && y_scale < 1.0f)
+  {
+    y_scale = 1.0f + 0.5f * (1.0f - y_scale);
+    y_shift = base_h * (1.0f - y_scale) * 0.5f;
+  }
 
   // The transform maps framebuffer pixels to NDC as:
   //   ndc' = scale * ndc + c
