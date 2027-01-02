@@ -91,7 +91,7 @@ All paths below are relative to the ColorsRecomp user directory (`%APPDATA%\Colo
 | Installed game | `%APPDATA%\ColorsRecomp\Game` | `~/.local/share/ColorsRecomp/Game` | Extracted game files created by `--install`. |
 | Main configuration | `%APPDATA%\ColorsRecomp\config.ini` | `~/.local/share/ColorsRecomp/config.ini` | Runtime and frontend settings (see the table below). |
 | Default game pointer | `%APPDATA%\ColorsRecomp\default-game.txt` | `~/.local/share/ColorsRecomp/default-game.txt` | Optional path to the installed game root, written by the installer and used when `--game` is not given. |
-| Game saves | `%APPDATA%\ColorsRecomp\Save` | `~/.local/share/ColorsRecomp/Save` | Sonic Colors save data. Legacy saves are migrated here automatically. |
+| Game saves | `%APPDATA%\ColorsRecomp\Saves` | `~/.local/share/ColorsRecomp/Saves` | Sonic Colors save data. Legacy `Save` and NAND saves are migrated here automatically. |
 | Screenshots | `%APPDATA%\ColorsRecomp\ScreenShots` | `~/.local/share/ColorsRecomp/ScreenShots` | In-game screenshots (`F10`), saved as timestamped PNG files. |
 | Graphics mods | `%APPDATA%\ColorsRecomp\Load\GraphicMods` | `~/.local/share/ColorsRecomp/Load/GraphicMods` | Dolphin graphics mod JSON files, searched recursively. |
 | Custom textures | `%APPDATA%\ColorsRecomp\Load\Textures` | `~/.local/share/ColorsRecomp/Load/Textures` | Custom/HD textures, searched recursively; generated dynamic input textures are also placed here. |

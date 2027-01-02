@@ -279,7 +279,7 @@ private:
   std::string m_target_path;
 };
 
-// Keep Sonic Colors saves in <user folder>/Save rather than the Dolphin NAND
+// Keep Sonic Colors saves in <user folder>/Saves rather than the Dolphin NAND
 // title directory.  Routing through Dolphin's existing save-redirect support
 // keeps every IOS filesystem operation (including deletes and directory scans)
 // on the same host folder while preserving SNCE/SNCP/SNCJ title IDs.
@@ -297,15 +297,19 @@ bool ConfigureColorsSaveRedirect(BootParameters* boot, const std::string &game_i
     return false;
 
   const std::string save_path =
-      user_root == "/" ? "/Save" : user_root + "/Save";
+      user_root == "/" ? "/Saves" : user_root + "/Saves";
   const std::string user_prefix = user_root == "/" ? "" : user_root;
 
-  // The Wii NAND now lives in a temporary workspace, so migrate saves from
-  // the legacy user/Wii/title/.../data directory ourselves before redirecting
-  // the filesystem.
+  // Migrate saves from the previous user/Save directory, or from the legacy
+  // user/Wii/title/.../data directory now that the Wii NAND lives in a
+  // temporary workspace, before redirecting the filesystem.
   if (!File::IsDirectory(save_path)) {
     File::CreateDirs(save_path);
-    if (game_id.size() >= 4) {
+    bool migrated = false;
+    const std::string previous_save_path = user_prefix + "/Save";
+    if (File::IsDirectory(previous_save_path))
+      migrated = File::Copy(previous_save_path, save_path);
+    if (!migrated && game_id.size() >= 4) {
       const auto *id_bytes =
           reinterpret_cast<const unsigned char *>(game_id.data());
       const u32 title_low = (static_cast<u32>(id_bytes[0]) << 24) |
@@ -325,7 +329,7 @@ bool ConfigureColorsSaveRedirect(BootParameters* boot, const std::string &game_i
   patch.m_id = "ColorsRecompSaveRedirect";
   patch.m_file_data_loader = std::move(loader);
   DiscIO::Riivolution::Savegame savegame;
-  savegame.m_external = "Save";
+  savegame.m_external = "Saves";
   savegame.m_clone = false;
   patch.m_savegame_patches.push_back(std::move(savegame));
   boot->riivolution_patches.push_back(std::move(patch));
