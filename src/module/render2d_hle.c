@@ -655,6 +655,11 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec964(
 // camera flags at +112), so clear that bit after scaling: the camera wrapper
 // rebuilds the untransformed matrix on the next call instead of compounding
 // the scale on the cached matrix.
+//
+// The SFD video player draws its frame through the same 640x480 2D renderer
+// and installs its own orthographic projection through 0x8011CF84 at the
+// 0x801758EC call site.  Scale that projection too so movies keep their 16:9
+// aspect ratio on non-16:9 outputs instead of stretching to the window.
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_8036ed10(
     CPUState* cpu)
 {
@@ -664,7 +669,8 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_8036ed10(
   const bool overframe = lr == 0x800B49B0u;
   const bool loading_scene_camera =
       lr == 0x805B2334u && cpu->gpr[4] == 1u;
-  if (!overframe && !loading_scene_camera)
+  const bool movie_player = lr == 0x801758ECu && cpu->gpr[4] == 1u;
+  if (!overframe && !loading_scene_camera && !movie_player)
     return false;
   u8* matrix = colors_hle_guest_ptr(cpu, cpu->gpr[3], 64u);
   if (!matrix)

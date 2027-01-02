@@ -59,7 +59,7 @@ The game installer extracts the game by default in `%APPDATA%\ColorsRecomp\Game`
 
 - Uses Dolphin’s widescreen hack together with a centered 16:9 UI/HUD canvas transform for non-4:3 output.
 - The 4:3 UI design is stretched to a 16:9 layout, then uniformly scaled and centered on the actual output screen; full-screen backgrounds keep covering the whole frame.
-- Includes handling for queued UI quads, text glyphs, custom UI image widgets, OverFrame EF particles, the loading-screen 3D planet scene, and full-frame result backgrounds.
+- Includes handling for queued UI quads, text glyphs, custom UI image widgets, OverFrame EF particles, the loading-screen 3D planet scene, full-frame result backgrounds, and SFD video playback.
 - Controlled by widescreen_hack in config.ini; module-side UI layout can be disabled separately with `COLORS_WIDESCREEN_HLE=0`.
 
 ### Graphics Mods and Custom Texture Loading
