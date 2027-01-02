@@ -298,6 +298,21 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_802defb4(
 
 static int render2d_ui_queue_transformed;
 
+static bool render2d_rect_covers_full_frame(
+    float min_x, float max_x, float min_y, float max_y,
+    float base_w, float base_h)
+{
+  const float width = max_x - min_x;
+  const float height = max_y - min_y;
+  const bool full_width =
+      (min_x <= base_w * 0.0125f && max_x >= base_w * 0.9875f &&
+       width >= base_w * 0.975f);
+  const bool full_height =
+      (min_y <= base_h * 0.0125f && max_y >= base_h * 0.9875f &&
+       height >= base_h * 0.975f);
+  return full_width && full_height;
+}
+
 static void render2d_widescreen_canvas_transform(
     CPUState* ctx, float* base_w_out, float* base_h_out,
     Render2DCanvasTransform* out)
@@ -425,15 +440,8 @@ static void render2d_widescreen_transform_ui_queue(CPUState* ctx)
       if (y > max_y) max_y = y;
     }
   }
-  const float width = max_x - min_x;
-  const float height = max_y - min_y;
-  const bool full_width =
-      (min_x <= base_w * 0.0125f && max_x >= base_w * 0.9875f &&
-       width >= base_w * 0.975f);
-  const bool full_height =
-      (min_y <= base_h * 0.0125f && max_y >= base_h * 0.9875f &&
-       height >= base_h * 0.975f);
-  const bool full_frame = full_width && full_height;
+  const bool full_frame = render2d_rect_covers_full_frame(
+      min_x, max_x, min_y, max_y, base_w, base_h);
 
   for (u32 i = 0; i < count; ++i)
   {
@@ -483,8 +491,32 @@ static void render2d_widescreen_transform_ui_widget(
   if (!render2d_is_ui_widget_call_site(ctx->lr))
     return;
 
+  float base_w = RENDER2D_UI_BASE_WIDTH;
+  float base_h = RENDER2D_UI_BASE_HEIGHT;
   Render2DCanvasTransform transform;
-  render2d_widescreen_canvas_transform(ctx, NULL, NULL, &transform);
+  render2d_widescreen_canvas_transform(ctx, &base_w, &base_h, &transform);
+
+  // Full-frame image widgets (the result-screen background, for example) are
+  // backdrops and must keep covering the whole output frame instead of being
+  // shrunk into the centered 16:9 UI canvas.
+  float min_x = 1.0e30f;
+  float max_x = -1.0e30f;
+  float min_y = 1.0e30f;
+  float max_y = -1.0e30f;
+  for (u32 i = 0; i < count; ++i)
+  {
+    const u8* v = data + i * 24u;
+    const float x = render2d_load_f32(v);
+    const float y = render2d_load_f32(v + 4u);
+    if (x < min_x) min_x = x;
+    if (x > max_x) max_x = x;
+    if (y < min_y) min_y = y;
+    if (y > max_y) max_y = y;
+  }
+  if (render2d_rect_covers_full_frame(min_x, max_x, min_y, max_y,
+                                      base_w, base_h))
+    return;
+
   for (u32 i = 0; i < count; ++i)
   {
     u8* v = data + i * 24u;
@@ -614,12 +646,25 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_805ec964(
 // projection's screen axes at the GXSetProjection call from that pass
 // (0x800B4974 calls 0x8036ED10 at 0x800B49AC) so OverFrame particles stay
 // aligned and proportioned with the rest of the UI on non-16:9 surfaces.
+//
+// The loading-screen planet is a G3D scene rendered with its own orthographic
+// camera (NW4R G3D applies it through GXSetProjection at 0x805B2334).  GX's
+// widescreen aspect hack only adjusts perspective projections, so this
+// orthographic camera also needs the same centered 16:9 canvas scale.  Its
+// projection matrix is cached in the camera object (dirty bit 0x80 in the
+// camera flags at +112), so clear that bit after scaling: the camera wrapper
+// rebuilds the untransformed matrix on the next call instead of compounding
+// the scale on the cached matrix.
 __attribute__((visibility("hidden"))) bool colors_hle_render2d_8036ed10(
     CPUState* cpu)
 {
   if (!colors_hle_render2d_widescreen_enabled())
     return false;
-  if ((cpu->lr & ~3u) != 0x800B49B0u)
+  const u32 lr = cpu->lr & ~3u;
+  const bool overframe = lr == 0x800B49B0u;
+  const bool loading_scene_camera =
+      lr == 0x805B2334u && cpu->gpr[4] == 1u;
+  if (!overframe && !loading_scene_camera)
     return false;
   u8* matrix = colors_hle_guest_ptr(cpu, cpu->gpr[3], 64u);
   if (!matrix)
@@ -654,6 +699,16 @@ __attribute__((visibility("hidden"))) bool colors_hle_render2d_8036ed10(
     const float row1 = render2d_load_f32(matrix + off_y);
     render2d_store_f32(matrix + off_x, x_scale * row0 + c_x * row3[i]);
     render2d_store_f32(matrix + off_y, y_scale * row1 + c_y * row3[i]);
+  }
+  if (loading_scene_camera)
+  {
+    const u32 camera = cpu->gpr[31];
+    if (camera != 0u && cpu->gpr[3] == camera + 48u)
+    {
+      u8* flags = colors_hle_guest_ptr(cpu, camera + 112u, 4u);
+      if (flags)
+        render2d_store_be32(flags, render2d_load_be32(flags) & ~0x80u);
+    }
   }
   return false;
 }
