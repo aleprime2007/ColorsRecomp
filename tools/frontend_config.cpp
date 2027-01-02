@@ -209,7 +209,21 @@ ConfigResult LoadConfig(const fs::path &user_directory,
     const std::string key = Lower(Trim(trimmed.substr(0, separator)));
     const std::string raw_value = Trim(trimmed.substr(separator + 1));
     const std::string value = Lower(raw_value);
-    if (key == "resolution_scale") {
+    if (key == "width") {
+      unsigned int parsed = 0;
+      const auto result =
+          std::from_chars(raw_value.data(), raw_value.data() + raw_value.size(), parsed);
+      if (result.ec != std::errc{} || result.ptr != raw_value.data() + raw_value.size())
+        return {.error = "width must be a positive integer"};
+      config.width = static_cast<int>(parsed);
+    } else if (key == "height") {
+      unsigned int parsed = 0;
+      const auto result =
+          std::from_chars(raw_value.data(), raw_value.data() + raw_value.size(), parsed);
+      if (result.ec != std::errc{} || result.ptr != raw_value.data() + raw_value.size())
+        return {.error = "height must be a positive integer"};
+      config.height = static_cast<int>(parsed);
+    } else if (key == "resolution_scale") {
       if (!ParseResolutionScale(raw_value, &config.resolution_scale))
         return {.error = "resolution_scale must be a number between 0.5 and 2.0"};
     } else if (key == "backend" || key == "graphics_backend") {
@@ -363,9 +377,11 @@ bool SaveConfig(const fs::path &user_directory, const ConfigResult &config,
       *error = "can't write " + (user_directory / "config.ini").string();
     return false;
   }
-  file << "# Sonic Colors Recompiled settings\n"
+  file << "# Colors Recompiled settings\n"
           "\n[Video]\n"
           "backend=" << graphics_backend << '\n'
+          << "width=" << config.width << '\n'
+          << "height=" << config.height << '\n'
        << "resolution_scale=" << FormatFloat(config.resolution_scale, 2) << '\n'
        << "fullscreen=" << (config.fullscreen ? "true" : "false") << '\n'
        << "vsync=" << (config.vsync ? "true" : "false") << '\n'

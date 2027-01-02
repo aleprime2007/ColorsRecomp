@@ -626,7 +626,28 @@ void Host_UpdateTitle(const std::string &) {
 void Host_UpdateDisasmDialog() {}
 void Host_JitCacheInvalidation() {}
 void Host_JitProfileDataWiped() {}
-void Host_RequestRenderWindowSize(int, int) {}
+void Host_RequestRenderWindowSize(int width, int height)
+{
+  // Remember the last reported window size so the config file is only updated
+  // when the size actually changes.  Present.cpp already deduplicates calls,
+  // but this guards against duplicate writes from other callers.
+  static int s_last_width = 0;
+  static int s_last_height = 0;
+  if (width == s_last_width && height == s_last_height)
+    return;
+  s_last_width = width;
+  s_last_height = height;
+  if (s_frontend_config_directory.empty())
+    return;
+  auto config = moderngekko::frontend::LoadConfig(s_frontend_config_directory, true);
+  if (!config)
+    return;
+  config.width = width;
+  config.height = height;
+  std::string error;
+  if (!moderngekko::frontend::SaveConfig(s_frontend_config_directory, config, &error))
+    std::fprintf(stderr, "[config] could not save window size: %s\n", error.c_str());
+}
 bool Host_RendererHasFocus() {
   return !s_platform || s_platform->IsWindowFocused();
 }

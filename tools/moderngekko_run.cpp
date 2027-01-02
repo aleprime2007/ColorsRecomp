@@ -7,6 +7,8 @@
 #include "netplay_session.hpp"
 
 #include "Common/StringUtil.h"
+#include "Common/Config/Config.h"
+#include "Core/Config/MainSettings.h"
 #include "DiscIO/DiscExtractor.h"
 #include "DiscIO/Filesystem.h"
 #include "DiscIO/Volume.h"
@@ -639,6 +641,11 @@ int RunMain(int argc, char **argv) {
   config.show_fps_in_title = frontend_config.show_fps_in_title;
   config.enable_60fps = frontend_config.enable_60fps;
   config.show_stats = frontend_config.show_stats;
+  if (frontend_config.width > 0 && frontend_config.height > 0)
+  {
+    Config::SetBase(Config::MAIN_RENDER_WINDOW_WIDTH, frontend_config.width);
+    Config::SetBase(Config::MAIN_RENDER_WINDOW_HEIGHT, frontend_config.height);
+  }
   config.graphics.graphics_mods =
       cli_graphics_mods.value_or(frontend_config.graphics_mods);
   config.graphics.custom_textures =

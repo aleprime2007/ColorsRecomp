@@ -24,6 +24,8 @@ struct ConfigResult {
 #else
   std::string graphics_backend = "Vulkan";
 #endif
+  int width = 0;
+  int height = 0;
   float resolution_scale = 1;
   bool fullscreen = true;
   bool vsync = true;
