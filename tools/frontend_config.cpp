@@ -89,7 +89,7 @@ bool ParseBoolean(const std::string &value, bool *result) {
 
 // Accepts both fractions ("0.8") and percentages ("80%") so hand-edited
 // configs stay convenient.
-bool ParseResolutionScale(std::string value, float *result) {
+bool ParseFloat(std::string value, float *result) {
   value = Trim(std::move(value));
   bool percent = false;
   if (!value.empty() && value.back() == '%') {
@@ -224,7 +224,7 @@ ConfigResult LoadConfig(const fs::path &user_directory,
         return {.error = "height must be a non-negative integer"};
       config.height = static_cast<int>(parsed);
     } else if (key == "resolution_scale") {
-      if (!ParseResolutionScale(raw_value, &config.resolution_scale))
+      if (!ParseFloat(raw_value, &config.resolution_scale))
         return {.error = "resolution_scale must be a number between 0.5 and 2.0"};
     } else if (key == "backend" || key == "graphics_backend") {
       config.graphics_backend = NormalizeGraphicsBackend(raw_value);
