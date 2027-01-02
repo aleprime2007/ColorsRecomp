@@ -37,17 +37,17 @@ The game installer extracts the game by default in `%APPDATA%\ColorsRecomp\Game`
 
 ## Main Features
 
-### 1. Support for 4K
+### Support for 4K
 
 - The renderer follows the window’s actual backbuffer size and renders at high internal resolutions, so the game can be displayed at 4K.
 - Resolution scaling is configured through the video settings (`resolution_scale`) and is independent of the game’s original 640×480 internal UI layout.
 
-### 2. 60 FPS
+### 60 FPS
 
 - Enables the game’s 60 FPS mode via its Action Replay patch so gameplay and rendering can run at 60 frames per second instead of the original 30 FPS cap.
 - Works alongside the runtime’s delta-time pacing so gameplay speed stays correct at higher or variable host frame rates.
 
-### 3. Delta-time pacing for variable frame rates
+### Delta-time pacing for variable frame rates
 
 - Measures the real VI field interval and feeds it into the game’s timestep divisor (`0x808F2D90`).
 - At 60 FPS the game advances its normal 1/60 s step; at other frame rates the guest dt scales with wall time so simulation speed stays at 100%.
@@ -55,14 +55,14 @@ The game installer extracts the game by default in `%APPDATA%\ColorsRecomp\Game`
 - Audio and SFD movie playback use a continuous wall-time clock anchored to the same field timing, avoiding bursts or stutter.
 - Can be disabled with `COLORS_DELTA_TIME=0`; tracing is available with `COLORS_DELTA_TIME_TRACE=1`.
 
-### 4. Widescreen Support (Extremely Experimental)
+### Widescreen Support (Extremely Experimental)
 
 - Uses Dolphin’s widescreen hack together with a centered 16:9 UI/HUD canvas transform for non-4:3 output.
 - The 4:3 UI design is stretched to a 16:9 layout, then uniformly scaled and centered on the actual output screen; full-screen backgrounds keep covering the whole frame.
 - Includes handling for queued UI quads, text glyphs, custom UI image widgets, OverFrame EF particles, the loading-screen 3D planet scene, and full-frame result backgrounds.
 - Controlled by widescreen_hack in config.ini; module-side UI layout can be disabled separately with `COLORS_WIDESCREEN_HLE=0`.
 
-### 5. Graphics Mods and Custom Texture Loading
+### Graphics Mods and Custom Texture Loading
 
 - Both are enabled by default and live in the user directory (`%APPDATA%\ColorsRecomp` on Windows, `~/.local/share/ColorsRecomp` on Linux).
 - `Load/GraphicMods/` holds Dolphin graphics mod JSON files, searched recursively.
@@ -70,13 +70,13 @@ The game installer extracts the game by default in `%APPDATA%\ColorsRecomp\Game`
 - An optional `SNCE8P` (or applicable game-ID) subfolder may be used, but assets can also be placed directly in the folders; the legacy layout still works.
 - Texture hashes are derived from Sonic Colors itself, so packs made for other games do not match.
 
-### 6. Dynamic Input Textures (controller button prompts)
+### Dynamic Input Textures (controller button prompts)
 
 - Dolphin dynamic input texture packs are loaded from `Load/DynamicInputTextures/` recursively.
 - At boot, they are expanded into a generated folder under `Load/Textures/`, so the same `custom_textures` switch controls both custom textures and dynamic input prompts.
 - Supports the optional game-ID subfolder layout as well.
 
-### 7. Anti-Aliasing (MSAA and SSAA)
+### Anti-Aliasing (MSAA and SSAA)
 
 - Supports multisample anti-aliasing (MSAA) and supersampling anti-aliasing (SSAA) through the video configuration (`anti_aliasing`).
 - The runtime parses the selected anti-aliasing mode, sets the corresponding MSAA sample count and SSAA flag, and reports the active mode in the log.
